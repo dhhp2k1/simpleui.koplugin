@@ -2802,6 +2802,13 @@ end
 function M.getStretchedCoverBB(filepath, w, h)
     if M.isCoverMissing(filepath) then return nil end
 
+    if not M._cover_extract_pending[filepath] then
+        local cached = SUICoverCache:get(filepath)
+        if cached and cached:getWidth() >= w and cached:getHeight() >= h then
+            return cached
+        end
+    end
+
     -- Reject non-regular-file paths before the extractor (can segfault).
     if _lfsMode(filepath) ~= "file" then return _noCover(filepath) end
 
@@ -2846,6 +2853,12 @@ end
 function M.getCroppedCoverBB(filepath, w, h, align)
     if M.isCoverMissing(filepath) then return nil end
 
+    local slot_key = _cropSlotKey(w, h, align)
+    if not M._cover_extract_pending[filepath] then
+        local cropped = _cropGet(filepath, slot_key)
+        if cropped then return cropped end
+    end
+
     if _lfsMode(filepath) ~= "file" then return _noCover(filepath) end
 
     local bim = M.getBookInfoManager()
@@ -2864,7 +2877,6 @@ function M.getCroppedCoverBB(filepath, w, h, align)
     end
 
     M._cover_extract_pending[filepath] = nil
-    local slot_key = _cropSlotKey(w, h, align)
     local cropped = _cropGet(filepath, slot_key)
     if cropped then return cropped end
 

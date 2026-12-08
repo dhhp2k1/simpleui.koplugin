@@ -79,6 +79,21 @@ local function _inZone(z, x, y, sw, sh)
        and y >= z.ratio_y * sh and y < (z.ratio_y + z.ratio_h) * sh
 end
 
+local function _hasRect(d)
+    return d and type(d.x) == "number" and type(d.y) == "number"
+        and type(d.w) == "number" and type(d.h) == "number"
+        and d.w > 0 and d.h > 0
+end
+
+local function _unionDimen(a, b)
+    if not (_hasRect(a) and _hasRect(b)) then return nil end
+    local x1 = math.min(a.x, b.x)
+    local y1 = math.min(a.y, b.y)
+    local x2 = math.max(a.x + a.w, b.x + b.w)
+    local y2 = math.max(a.y + a.h, b.y + b.h)
+    return Geom:new{ x = x1, y = y1, w = x2 - x1, h = y2 - y1 }
+end
+
 
 -- Lazy-loaded module references — loaded once on first use.
 local _SH = nil
@@ -938,6 +953,7 @@ function ScreenWidget:init()
     self._kb_stop            = nil
     self._db_conn            = nil
     self._cover_poll_timer   = nil
+    self._cover_prefetch_timer = nil
     self._cover_mod_slots    = nil
     self._enabled_mods_cache = nil
     self._ctx_cache          = nil
@@ -2267,6 +2283,7 @@ end
 -- Called on every page turn (keep_cache=true) and on full refreshes (false).
 -- ---------------------------------------------------------------------------
 function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
+    self:_cancelCoverPrefetch()
     if not keep_cache then
         if stats_only then
             self._ctx_cache = nil
@@ -3271,18 +3288,25 @@ end
 -- collection change, ...) must call this afterwards. The label is recomputed
 -- from ctx, so this is always safe to call: it is a no-op (no setDirty) when
 -- the label is identical to the one already mounted.
-function ScreenWidget:_syncBookModLabel(mod_id)
+function ScreenWidget:_syncBookModLabel(mod_id, defer_repaint)
     local slot = self._book_mod_label_slots and self._book_mod_label_slots[mod_id]
     local ctx  = self._ctx_cache
-    if not (slot and slot.parent and ctx) then return end
+    if not (slot and slot.parent and ctx) then return nil end
+    local old_label = slot.parent[slot.index]
+    local old_dimen = old_label and old_label.dimen
     local new_label = self:_labelFor(slot.mod, slot.col_w, ctx, slot.inside)
-    if not new_label or new_label == slot.parent[slot.index] then return end
+    if not new_label or new_label == old_label then return nil end
     slot.parent[slot.index] = new_label
-    if new_label.dimen then
-        self:_repaintIfShown(function() return "ui", new_label.dimen, true end)
+    local dirty_dimen = (_hasRect(new_label.dimen) and new_label.dimen)
+                     or (_hasRect(old_dimen) and old_dimen)
+                     or new_label.dimen
+    if defer_repaint then return dirty_dimen end
+    if dirty_dimen then
+        self:_repaintIfShown(function() return "ui", dirty_dimen, true end)
     else
         self:_repaintIfShown("ui")
     end
+    return dirty_dimen
 end
 
 function ScreenWidget:_refreshBookModSlot(mod_id)
@@ -3290,9 +3314,12 @@ function ScreenWidget:_refreshBookModSlot(mod_id)
     local slot = self._book_mod_slots[mod_id]
     if not slot or not slot.mod or type(slot.mod.build) ~= "function" then return false end
 
+    self:_cancelCoverPrefetch()
+
     local new_widget, new_content = self:_buildModWidget(slot.mod, slot.col_w, self._ctx_cache, slot.min_h)
     if not new_widget then return false end
 
+    local body_dimen
     if slot.has_menu then
         if not (self._wrapper_pool and self._wrapper_pool[mod_id]) then return false end
         -- Reuses _makeModWrapper (instead of swapping wrapper[1] by hand) so
@@ -3302,16 +3329,33 @@ function ScreenWidget:_refreshBookModSlot(mod_id)
         local wrapper = self:_makeModWrapper(slot.mod, new_widget, slot.col_w)
         slot.widget  = new_widget
         slot.content = new_content
-        local rtype = self:_bookModRefreshType(mod_id)
-        self:_repaintIfShown(function() return rtype, wrapper.dimen, true end)
+        body_dimen   = wrapper.dimen
     else
         if not slot.parent then return false end
         slot.parent[slot.index] = new_widget
         slot.widget  = new_widget
         slot.content = new_content
-        local rtype = self:_bookModRefreshType(mod_id)
-        self:_repaintIfShown(function() return rtype, new_widget.dimen, true end)
+        body_dimen   = new_widget.dimen
     end
+
+    -- Sync the section title ("1/2" indicator + chevrons) before requesting
+    -- the repaint so label + grid can coalesce into a single e-ink flush.
+    local label_dimen = self:_syncBookModLabel(mod_id, true)
+    local rtype       = self:_bookModRefreshType(mod_id)
+    local combined    = _unionDimen(body_dimen, label_dimen)
+    if combined then
+        self:_repaintIfShown(function() return rtype, combined, true end)
+    else
+        self:_repaintIfShown(function() return rtype, body_dimen, true end)
+        if label_dimen then
+            if _hasRect(label_dimen) then
+                self:_repaintIfShown(function() return "ui", label_dimen, true end)
+            else
+                self:_repaintIfShown("ui")
+            end
+        end
+    end
+
     -- The stats updater patches the widget now mounted, not the replaced one.
     local stats_slot = self._stats_mod_slots and self._stats_mod_slots[mod_id]
     if stats_slot then stats_slot.content = new_content end
@@ -3336,11 +3380,9 @@ function ScreenWidget:_refreshBookModSlot(mod_id)
         self:_scheduleCoverPoll()
     end
 
-    -- Surgical repaint of the page indicator ("1/2") and its chevrons in the
-    -- section title: slot.mod.build() (above) already updated ctx with the
-    -- current page, but the title lives in a sibling widget outside the
-    -- tree just replaced, so it needs its own sync call here.
-    self:_syncBookModLabel(mod_id)
+    if new_content and new_content._prefetch_info then
+        self:_scheduleCoverPrefetch(new_content._prefetch_info)
+    end
 
     return true
 end
@@ -3348,6 +3390,7 @@ end
 -- Immediate full rebuild — bypasses debounce. Used by showSettingsMenu's
 -- onCloseWidget to guarantee the HS reflects changes before the next paint.
 function ScreenWidget:_refreshImmediate(keep_cache)
+    self:_cancelCoverPrefetch()
     self._pending_refresh_token = {}
     self._refresh_scheduled     = false
     if not keep_cache then
@@ -3442,10 +3485,10 @@ function ScreenWidget:_scheduleCoverPoll()
 
         for mod_id, slot in pairs(slots) do
             if type(slot.mod.updateCovers) == "function" then
-                local ok, all_done, changed = pcall(slot.mod.updateCovers, slot.widget, ctx)
+                local ok, all_done, changed, dirty_dimen = pcall(slot.mod.updateCovers, slot.widget, ctx)
                 if ok then
                     local wrapper = self_ref._wrapper_pool and self_ref._wrapper_pool[mod_id]
-                    local dimen   = (wrapper and wrapper.dimen) or (slot.widget and slot.widget.dimen)
+                    local dimen   = dirty_dimen or (wrapper and wrapper.dimen) or (slot.widget and slot.widget.dimen)
                     -- Repaint only when a cover was actually patched in.
                     if dimen and changed then
                         self_ref.dithered = true
@@ -3697,7 +3740,61 @@ end
 -- be seen — either genuinely suspended (device sleep) or soft-parked
 -- (hidden underneath the reader, see onShowingReader below). Shared by
 -- both call sites so there is exactly one place this teardown subset lives.
+function ScreenWidget:_cancelCoverPrefetch()
+    if self._cover_prefetch_timer then
+        UIManager:unschedule(self._cover_prefetch_timer)
+        self._cover_prefetch_timer = nil
+    end
+end
+
+function ScreenWidget:_scheduleCoverPrefetch(info)
+    self:_cancelCoverPrefetch()
+    local ok_gr, GridRenderer = pcall(require, "engines/sui_book_grid")
+    if not (ok_gr and GridRenderer and GridRenderer.collectAdjacentPrefetchTargets) then return end
+    local targets = GridRenderer.collectAdjacentPrefetchTargets(info)
+    if not targets or #targets == 0 then return end
+
+    local SUICoverCache = require("infra/sui_cover_cache")
+    local self_ref = self
+    local idx = 1
+    local enqueued = false
+    local step
+    step = function()
+        self_ref._cover_prefetch_timer = nil
+        if _sget(self_ref._id, "_instance") ~= self_ref then return end
+        if not (self_ref:isActive() and UI.isUncovered(self_ref)) then return end
+
+        while idx <= #targets do
+            local t = targets[idx]
+            idx = idx + 1
+            if not Config.isCoverMissing(t.fp) then
+                local cached = SUICoverCache:get(t.fp)
+                if not (cached and cached:getWidth() >= t.w and cached:getHeight() >= t.h) then
+                    local prev_q = Config._cover_extract_queue and #Config._cover_extract_queue or 0
+                    Config.getStretchedCoverBB(t.fp, t.w, t.h)
+                    local cur_q = Config._cover_extract_queue and #Config._cover_extract_queue or 0
+                    if cur_q > prev_q then
+                        enqueued = true
+                    end
+                    break
+                end
+            end
+        end
+
+        if idx <= #targets then
+            self_ref._cover_prefetch_timer = step
+            UIManager:scheduleIn(0.05, step)
+        elseif enqueued then
+            Config.flushCoverQueue()
+        end
+    end
+
+    self._cover_prefetch_timer = step
+    UIManager:scheduleIn(0.35, step)
+end
+
 function ScreenWidget:_pauseBackgroundWork()
+    self:_cancelCoverPrefetch()
     if self._cover_poll_timer then
         UIManager:unschedule(self._cover_poll_timer)
         self._cover_poll_timer = nil
@@ -3932,6 +4029,7 @@ function ScreenWidget:onCloseWidget()
         UIManager:unschedule(self._cover_poll_timer)
         self._cover_poll_timer = nil
     end
+    self:_cancelCoverPrefetch()
     -- Invalidate debounce token so any scheduled callback becomes a no-op.
     self._pending_refresh_token = {}
     self._refresh_scheduled     = false

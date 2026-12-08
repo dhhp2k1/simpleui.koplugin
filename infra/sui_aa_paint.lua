@@ -266,8 +266,20 @@ end
 -- until the next raster cache lookup.
 function M.ringMask(d, thickness, fraction, track_cov)
     track_cov = track_cov or _DEFAULT_TRACK_COV
-    local key = string.format("%.17g:%.17g:%.17g:%.17g", d, thickness, fraction, track_cov)
-    return RasterCache.get("ring", key, _buildRingMask, d, thickness, fraction, track_cov).bb
+    local f = fraction or 0
+    if f <= 0 then
+        f = 0
+    elseif f >= 1 then
+        f = 1
+    else
+        -- Quantize to 0.5% steps (while keeping 0 and 1 distinct) so small
+        -- reading-progress changes reuse cached ring masks instead of
+        -- rasterizing a new buffer per 0.01% delta.
+        f = math.floor(f * 200 + 0.5) / 200
+        if f <= 0 then f = 1 / 200 elseif f >= 1 then f = 199 / 200 end
+    end
+    local key = string.format("%.17g:%.17g:%.4f:%.17g", d, thickness, f, track_cov)
+    return RasterCache.get("ring", key, _buildRingMask, d, thickness, f, track_cov).bb
 end
 
 -- Signed distance from (px,py) to the edge of a downward-pointing pentagon

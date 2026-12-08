@@ -104,14 +104,35 @@ end
 -- ---------------------------------------------------------------------------
 
 local _pending_bytes = 0
+local _gc_steps_left = 0
+
+local GC_STEP_SIZE     = 200
+local GC_STEP_INTERVAL = 0.05
+local GC_MAX_STEPS     = 24
+
+local _stepCollect
 
 local function _collect()
-    _pending_bytes = 0
-    collectgarbage("collect")
+    _gc_steps_left = GC_MAX_STEPS
+    _stepCollect()
+end
+
+_stepCollect = function()
+    local done = collectgarbage("step", GC_STEP_SIZE)
+    if done or _gc_steps_left <= 1 then
+        if not done then collectgarbage("collect") end
+        _gc_steps_left = 0
+        _pending_bytes = 0
+        return
+    end
+    _gc_steps_left = _gc_steps_left - 1
+    UIManager:scheduleIn(GC_STEP_INTERVAL, _stepCollect)
 end
 
 local function _scheduleCollect()
     UIManager:unschedule(_collect)
+    UIManager:unschedule(_stepCollect)
+    _gc_steps_left = 0
     UIManager:scheduleIn(IDLE_DELAY, _collect)
 end
 
@@ -151,6 +172,8 @@ end
 -- then forgets them so the hooked modules are not kept alive.
 function Memory.reset()
     UIManager:unschedule(_collect)
+    UIManager:unschedule(_stepCollect)
+    _gc_steps_left = 0
     _pending_bytes = 0
     local hooks = _reset_hooks
     _reset_hooks = {}

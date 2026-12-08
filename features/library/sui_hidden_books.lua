@@ -16,14 +16,57 @@ function Hidden.key(path)
     return "/" .. table.concat(parts, "/")
 end
 
+local _gen = 0
+local _cached_recs = nil
+local _cached_empty = true
+
+local function currentRecords()
+    local recs = Settings:get(KEY)
+    if type(recs) ~= "table" then
+        if _cached_recs ~= nil then
+            _cached_recs = nil
+            _cached_empty = true
+            _gen = _gen + 1
+        end
+        return nil
+    end
+    if recs ~= _cached_recs then
+        _cached_recs = recs
+        _cached_empty = (next(recs) == nil)
+        _gen = _gen + 1
+    end
+    return recs
+end
+
 local function records()
-    local value = Settings:get(KEY)
-    return type(value) == "table" and value or {}
+    return currentRecords() or {}
+end
+
+function Hidden.hasAny()
+    local recs = currentRecords()
+    return recs ~= nil and not _cached_empty
+end
+
+function Hidden.generation()
+    currentRecords()
+    return _gen
 end
 
 function Hidden.isHidden(path)
+    local recs = currentRecords()
+    if not recs or _cached_empty then return false end
+    if type(path) ~= "string" or path:sub(1, 1) ~= "/" then return false end
+    if recs[path] ~= nil then return true end
+    -- Canonical paths without /mnt/base-us/, //, /., or trailing / already
+    -- equal Hidden.key(path), so a miss here needs no regex/split work.
+    if not path:find("//", 1, true)
+            and not path:find("/.", 1, true)
+            and path:sub(1, 13) ~= "/mnt/base-us/"
+            and path:sub(-1) ~= "/" then
+        return false
+    end
     local key = Hidden.key(path)
-    return key ~= nil and records()[key] ~= nil
+    return key ~= nil and recs[key] ~= nil
 end
 
 function Hidden.hide(path)
@@ -61,6 +104,10 @@ end
 
 function Hidden.filterPaths(paths)
     local visible = {}
+    if not Hidden.hasAny() then
+        for i, path in ipairs(paths or {}) do visible[i] = path end
+        return visible
+    end
     for _i, path in ipairs(paths or {}) do
         if not Hidden.isHidden(path) then visible[#visible + 1] = path end
     end

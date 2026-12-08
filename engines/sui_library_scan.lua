@@ -71,6 +71,7 @@ local _cache = {}
 local DOC_PREFIX = "documents:"
 local MAX_CACHED = 6
 local _use_counter = 0
+local _scan_version = 0
 
 local function touch(entry)
     _use_counter = _use_counter + 1
@@ -157,7 +158,8 @@ local function rescan(key, home_dir, accepts)
     local root_mtime = lfs.attributes(home_dir, "modification")
     if root_mtime then dirs[home_dir] = root_mtime end
     walk(home_dir, 0, out, dirs, { count = 0 }, accepts)
-    local entry = { list = out, dirs = dirs, checked_at = os.time() }
+    _scan_version = _scan_version + 1
+    local entry = { list = out, dirs = dirs, checked_at = os.time(), version = _scan_version }
     touch(entry)
     _cache[key] = entry
     evictOldest(key)
@@ -188,9 +190,14 @@ function LibraryScan.getRaw(home_dir, include_hidden)
     if not home_dir or home_dir == "" then return {} end
     local entry = getEntry(home_dir, home_dir, supportedExt)
     local copy = {}
-    local Hidden = require("features/library/sui_hidden_books")
+    local Hidden = not include_hidden and require("features/library/sui_hidden_books") or nil
+    local check_hidden = Hidden and (type(Hidden.hasAny) ~= "function" or Hidden.hasAny())
+    if not check_hidden then
+        for i = 1, #entry.list do copy[i] = entry.list[i] end
+        return copy
+    end
     for i = 1, #entry.list do
-        if include_hidden or not Hidden.isHidden(entry.list[i].fp) then copy[#copy + 1] = entry.list[i] end
+        if not Hidden.isHidden(entry.list[i].fp) then copy[#copy + 1] = entry.list[i] end
     end
     return copy
 end
@@ -228,12 +235,19 @@ function LibraryScan.cachedContains(home_dir, fp)
     return set[fp] == true
 end
 
+--- Monotonic scan version for `home_dir`. Changes on rescan or invalidation.
+function LibraryScan.getVersion(home_dir)
+    if not home_dir or home_dir == "" then return nil end
+    return getEntry(home_dir, home_dir, supportedExt).version
+end
+
 --- Forces the next call to re-walk the filesystem, regardless of the
 --- mtime/TTL checks above. For callers that know the library changed
 --- through a path this cache can't observe on its own (e.g. plugin
 --- teardown, or a future manual "Rescan library" action). No argument
 --- clears every cached home_dir.
 function LibraryScan.invalidate(home_dir)
+    _scan_version = _scan_version + 1
     if home_dir then
         _cache[home_dir] = nil
         _cache[DOC_PREFIX .. home_dir] = nil

@@ -41,6 +41,7 @@ local SHUFFLE_KEY = "flat_library_shuffle_order" -- pfx .. SHUFFLE_KEY
 -- Preserve explicitly selected sorts; new shelves start with newest files.
 local DEFAULT_SORT = "date_desc"
 local _shelf_snapshots = {}
+local _sorted_cache = {}
 local SORT_ORDER   = {
     "title_asc", "title_desc", "author_asc",
     "date_desc", "date_asc", "size_desc", "size_asc", "shuffle",
@@ -54,12 +55,14 @@ local function getSortMode(pfx)
     return Config.readChoice(pfx .. SORT_KEY, SORT_ORDER, DEFAULT_SORT)
 end
 local function saveSortMode(pfx, mode)
+    _sorted_cache[pfx] = nil
     SUISettings:saveSetting(pfx .. SORT_KEY, mode)
 end
 local function getShuffleOrder(pfx)
     return SUISettings:readSetting(pfx .. SHUFFLE_KEY) or {}
 end
 local function saveShuffleOrder(pfx, fps)
+    _sorted_cache[pfx] = nil
     SUISettings:saveSetting(pfx .. SHUFFLE_KEY, fps)
 end
 
@@ -107,6 +110,7 @@ local function resetCaches()
     LibraryScan.invalidateTextMeta()
     _title_cache  = {}
     _author_cache = {}
+    _sorted_cache = {}
 end
 
 -- ---------------------------------------------------------------------------
@@ -200,26 +204,54 @@ local function getFileList(ctx)
     local home = LibraryScan.resolveHomeDir()
     if not home then return {} end
 
-    local raw = LibraryScan.getRaw(home)
-    local mode = getSortMode(pfx)
-    local fps = sortRaw(raw, mode, pfx)
-    -- Path snapshots survive ctx rebuilds. Only additions reset newest-first
-    -- shelves; removing/hiding a file must not steal the current page.
+    local Hidden      = require("features/library/sui_hidden_books")
+    local mode        = getSortMode(pfx)
+    local ver         = LibraryScan.getVersion and LibraryScan.getVersion(home)
+    local hgen        = Hidden.generation and Hidden.generation()
+    local shuffle_ref = (mode == "shuffle") and getShuffleOrder(pfx) or nil
+
     local previous = _shelf_snapshots[pfx]
+    local cached   = _sorted_cache[pfx]
+    if previous and previous.home == home and ver ~= nil and previous.scan_version == ver
+            and cached and cached.home == home and cached.mode == mode
+            and cached.scan_version == ver and cached.hidden_gen == hgen
+            and (mode ~= "shuffle" or cached.shuffle_ref == shuffle_ref) then
+        return cached.fps
+    end
+
+    local all_raw      = LibraryScan.getRaw(home, true)
+    local check_hidden = type(Hidden.hasAny) ~= "function" or Hidden.hasAny()
+    local visible_raw  = check_hidden and {} or all_raw
     local seen, arrived = {}, false
-    -- Visibility changes are not arrivals: track the physical inventory,
-    -- including hidden files, while displaying only the visible list above.
-    for _, entry in ipairs(LibraryScan.getRaw(home, true)) do
+    -- Single pass over the physical inventory (including hidden files):
+    -- visibility changes are not arrivals, while visible items are collected
+    -- simultaneously when any books are hidden.
+    for _, entry in ipairs(all_raw) do
         local fp = entry.fp
         seen[fp] = true
         if previous and previous.home == home and not previous.seen[fp] then
             arrived = true
         end
+        if check_hidden and not Hidden.isHidden(fp) then
+            visible_raw[#visible_raw + 1] = entry
+        end
     end
+
+    local fps = sortRaw(visible_raw, mode, pfx)
     if ctx and mode == "date_desc" and arrived then
         PageState.setPage(ctx, "flat_library", 1)
     end
-    _shelf_snapshots[pfx] = { home = home, seen = seen }
+    _shelf_snapshots[pfx] = { home = home, seen = seen, scan_version = ver }
+    if ver ~= nil and hgen ~= nil then
+        _sorted_cache[pfx] = {
+            home         = home,
+            mode         = mode,
+            scan_version = ver,
+            hidden_gen   = hgen,
+            shuffle_ref  = (mode == "shuffle") and getShuffleOrder(pfx) or nil,
+            fps          = fps,
+        }
+    end
     return fps
 end
 
@@ -229,6 +261,8 @@ local function hasUnseenBooks(pfx)
     local previous = _shelf_snapshots[pfx]
     local home = LibraryScan.resolveHomeDir()
     if not previous or previous.home ~= home then return false end
+    local ver = LibraryScan.getVersion and LibraryScan.getVersion(home)
+    if ver ~= nil and previous.scan_version == ver then return false end
     for _, entry in ipairs(LibraryScan.getRaw(home, true)) do
         if not previous.seen[entry.fp] then return true end
     end

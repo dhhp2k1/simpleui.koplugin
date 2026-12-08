@@ -646,9 +646,12 @@ end
 -- filter identically.
 local function _filterFileList(fps, opts, ctx)
     local Hidden = require("features/library/sui_hidden_books")
+    local check_hidden = type(Hidden.hasAny) ~= "function" or Hidden.hasAny()
+    if not check_hidden and not opts.filterItem then return fps end
     local filtered = {}
     for _, fp in ipairs(fps) do
-        if not Hidden.isHidden(fp) and (not opts.filterItem or opts.filterItem(fp, ctx)) then
+        if (not check_hidden or not Hidden.isHidden(fp))
+                and (not opts.filterItem or opts.filterItem(fp, ctx)) then
             filtered[#filtered + 1] = fp
         end
     end
@@ -989,9 +992,9 @@ function GridRenderer.build(w, ctx, opts)
         -- (infra/sui_cover_cache.lua), there's no crop alignment or elastic
         -- tolerance left to carry through to updateCovers below.
         if use_overlay then
-            cover_slots[#cover_slots+1] = { container = cover_widget, idx = 1, fp = fp, w = cw, h = ch }
+            cover_slots[#cover_slots+1] = { container = cover_widget, idx = 1, fp = fp, w = cw, h = ch, dirty_widget = tappable }
         else
-            cover_slots[#cover_slots+1] = { container = cell, idx = 1, fp = fp, w = cw, h = ch }
+            cover_slots[#cover_slots+1] = { container = cell, idx = 1, fp = fp, w = cw, h = ch, dirty_widget = tappable }
         end
 
         cell_widget = tappable
@@ -1085,32 +1088,87 @@ function GridRenderer.build(w, ctx, opts)
     result._row_progress_style  = progress_style
     result._row_uses_render_cell = opts.renderCell and true or false
     result._update_covers        = opts.updateCovers
+    if paged and npages > 1 and not opts.renderCell then
+        result._prefetch_info = {
+            fps       = fps,
+            page      = page,
+            npages    = npages,
+            max_items = max_items,
+            cw        = cw,
+            ch        = ch,
+        }
+    end
     return result
+end
+
+local function _hasRect(d)
+    return d and type(d.x) == "number" and type(d.y) == "number"
+        and type(d.w) == "number" and type(d.h) == "number"
+        and d.w > 0 and d.h > 0
+end
+
+local function _unionRect(a, b)
+    if not _hasRect(a) then return _hasRect(b) and Geom:new{ x = b.x, y = b.y, w = b.w, h = b.h } or nil end
+    if not _hasRect(b) then return Geom:new{ x = a.x, y = a.y, w = a.w, h = a.h } end
+    local x1 = math.min(a.x, b.x)
+    local y1 = math.min(a.y, b.y)
+    local x2 = math.max(a.x + a.w, b.x + b.w)
+    local y2 = math.max(a.y + a.h, b.y + b.h)
+    return Geom:new{ x = x1, y = y1, w = x2 - x1, h = y2 - y1 }
+end
+
+--- Returns ordered { fp, w, h } cover targets for the adjacent pages (next
+--- page first, then previous page), sized to the inner cover bitmap dims.
+function GridRenderer.collectAdjacentPrefetchTargets(info)
+    if not info or not info.fps or not info.max_items or info.max_items <= 0 then return {} end
+    local npages = info.npages or 1
+    if npages <= 1 then return {} end
+    local inset   = SUIStyle.coverShadowOffset(SUIStyle.SHADOW_MODULES)
+    local inner_w = math.max(1, (info.cw or 1) - inset - 2)
+    local inner_h = math.max(1, (info.ch or 1) - inset - 2)
+    local targets = {}
+    local function addPage(p)
+        if p < 1 or p > npages then return end
+        local first = (p - 1) * info.max_items + 1
+        local last  = math.min(first + info.max_items - 1, #info.fps)
+        for idx = first, last do
+            targets[#targets + 1] = { fp = info.fps[idx], w = inner_w, h = inner_h }
+        end
+    end
+    local page = info.page or 1
+    if page < npages then addPage(page + 1) end
+    if page > 1      then addPage(page - 1) end
+    return targets
 end
 
 -- ---------------------------------------------------------------------------
 -- updateCovers(widget, ctx) — patches every cover slot recorded by build()
 -- in place, calling SH.getBookCover for each slot not yet filled. Returns
--- all_done (every slot has its final cover or is confirmed missing) and
--- changed (a cover was patched in by this call).
+-- all_done (every slot has its final cover or is confirmed missing), changed
+-- (a cover was patched in by this call), and dirty_dimen (union rect of
+-- updated cells when their coordinates are known).
 -- ---------------------------------------------------------------------------
 function GridRenderer.updateCovers(widget, _ctx)
-    if not widget or not widget._cover_slots then return true, false end
+    if not widget or not widget._cover_slots then return true, false, nil end
     local SH = getSH()
-    if not SH then return true, false end
-    local all_done, changed = true, false
+    if not SH then return true, false, nil end
+    local all_done, changed, dirty_dimen = true, false, nil
     for _, slot in ipairs(widget._cover_slots) do
         if not slot.done then
             local new_cover = SH.getBookCover(slot.fp, slot.w, slot.h)
             if new_cover then
                 slot.container[slot.idx] = new_cover
                 slot.done, changed = true, true
+                local d = slot.dirty_widget and slot.dirty_widget.dimen
+                if _hasRect(d) then
+                    dirty_dimen = _unionRect(dirty_dimen, d)
+                end
             elseif not Config.isCoverMissing(slot.fp) then
                 all_done = false
             end
         end
     end
-    return all_done, changed
+    return all_done, changed, dirty_dimen
 end
 
 -- ---------------------------------------------------------------------------
