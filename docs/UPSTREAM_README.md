@@ -71,19 +71,19 @@ A clean, distraction-free UI plugin for KOReader. SimpleUI adds a **dedicated Ho
 
 Build the screen you want from modules — Currently Reading, Recent and New Books, To Be Read, Cover Deck, Collections, Reading Goals, Reading Stats, Reading Heatmap, Tabbed Grid, Quick Actions, Quote of the Day, a Tiny Critter and more. Each module is a box you size and place freely on a grid of 6 columns, so modules sit side by side; you can split a screen into **several pages**, save **presets**, set a **wallpaper** and create extra **Custom Screens**.
 
-See [docs/HOME_SCREEN.md](HOME_SCREEN.md) for every module and the layout tools.
+See [docs/HOME_SCREEN.md](docs/HOME_SCREEN.md) for every module and the layout tools.
 
 ### Tiny Critter
 
-A pixel-art companion that comments on your reading, remembers its mood, reacts to events (a finished book, a long session, low battery), offers daily challenges and suggests what to read next. Seven critters are bundled, and you can add your own critters, decorations and phrases. See [docs/CRITTER.md](CRITTER.md).
+A pixel-art companion that comments on your reading, remembers its mood, reacts to events (a finished book, a long session, low battery), offers daily challenges and suggests what to read next. Seven critters are bundled, and you can add your own critters, decorations and phrases. See [docs/CRITTER.md](docs/CRITTER.md).
 
 ### Reading Stats & Streaks
 
-A grid of stat cards you compose yourself (Cards, Detailed Cards with charts, or List), plus the Reading Insights, Streak Manager (with freezes), Reading Heatmap and Finished Books windows. See [docs/STATS.md](STATS.md).
+A grid of stat cards you compose yourself (Cards, Detailed Cards with charts, or List), plus the Reading Insights, Streak Manager (with freezes), Reading Heatmap and Finished Books windows. See [docs/STATS.md](docs/STATS.md).
 
 ### Library
 
-Browse by author, series or tags, search the whole library by metadata, group series into one entry, and customise folder covers and cover badges. See [docs/LIBRARY.md](LIBRARY.md).
+Browse by author, series or tags, search the whole library by metadata, group series into one entry, and customise folder covers and cover badges. See [docs/LIBRARY.md](docs/LIBRARY.md).
 
 ### Navigation Bar
 
@@ -129,6 +129,7 @@ Shortcut buttons configurable on the Home Screen, the Navigation Bar, the Title 
 
 - Assign any action to a **custom folder**, **collection**, or **KOReader plugin**
 - Quick **Wi-Fi toggle**, **frontlight control** and **Night Mode**
+- **Night Mode** shows the mode a tap switches to: **Night Mode** (moon) by day, **Day Mode** (sun) at night; each state's icon can be replaced separately (see [Icon Packs](docs/ICON_PACKS.md))
 - **Power menu** (Restart, Quit) accessible as a tab
 - **Bookmark Browser** — browse your highlights and bookmarks across all books
 - Every **Custom Screen** gets its own Quick Action automatically
@@ -139,8 +140,8 @@ Shortcut buttons configurable on the Home Screen, the Navigation Bar, the Title 
 - **Accent colour** (colour screens only) — **Style → Accent Color** sets the colour of active controls: slider fills, progress bars and rings, the heatmap, the active tab and selected segments. Black and white until you choose one; unchanged on monochrome screens. The picker works with the D-pad. Surfaces can also use a **secondary colour**, derived from the accent unless you pick one.
 - **Fonts** — choose the font family of text elements. Inter and Geist Pixel are bundled.
 - **Module labels** — classic or all-caps headings above modules.
-- **Cover elements** — badges, folder name and book stack (see [docs/LIBRARY.md](LIBRARY.md)).
-- **Icons** — replace system and action icons one by one, or install an [icon pack](ICON_PACKS.md). Icon presets save and restore your icon choices.
+- **Cover elements** — badges, folder name and book stack (see [docs/LIBRARY.md](docs/LIBRARY.md)).
+- **Icons** — replace system and action icons one by one, or install an [icon pack](docs/ICON_PACKS.md). Icon presets save and restore your icon choices.
 - **Night mode** and **portrait / landscape** are supported throughout; the UI also works with buttons only (no touch screen).
 
 ### Settings
@@ -168,7 +169,7 @@ Found under **About → Factory Reset**. This wipes every Simple UI setting — 
 
 ## Translations
 
-SimpleUI has full translation support. The UI language follows your KOReader language setting — no configuration needed. English is built in; every other language is a `locale/<code>.po` file. Browse the [`locale/`](../locale) folder for the languages available, and open a `.po` file in a PO editor such as [Poedit](https://poedit.net/) to see how complete it is. Coverage changes often as contributions come in, so it is not tracked here.
+SimpleUI has full translation support. The UI language follows your KOReader language setting — no configuration needed. English is built in; every other language is a `locale/<code>.po` file. Browse the [`locale/`](locale) folder for the languages available, and open a `.po` file in a PO editor such as [Poedit](https://poedit.net/) to see how complete it is. Coverage changes often as contributions come in, so it is not tracked here.
 
 > ⚠️ A `.po` file with a syntax error (an unescaped quote or a literal line break inside a string) cannot be loaded by KOReader, so that language falls back to English. Run `msgfmt --statistics -o /dev/null locale/<code>.po` to check a file.
 
@@ -196,7 +197,7 @@ The plugin first tries an exact match for the locale code (e.g. `pt_PT.po`), the
 - `\n` is a line break — keep it in the same position
 - Never modify the `msgid` line — only edit `msgstr`
 - If a `msgstr` is left empty (`""`), the English original is shown as a fallback
-- Submitting your translation as a Pull Request is very welcome — see [CONTRIBUTING.md](../CONTRIBUTING.md)
+- Submitting your translation as a Pull Request is very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
 
 
 ---
@@ -205,13 +206,13 @@ The plugin first tries an exact match for the locale code (e.g. `pt_PT.po`), the
 
 An icon pack replaces many SimpleUI icons at once — titlebar buttons, pagination chevrons, navigation tab icons, tab bar icons and quick-action icons. Install one from **Style → Icons → Icon Packs → Install pack from ZIP…**, or drop it into `<KOReader settings dir>/simpleui/sui_icons/packs/`. For a single icon, put an `.svg` in `<KOReader settings dir>/simpleui/custom_icons/` and pick it when editing a Quick Action.
 
-File names, the optional `pack.lua` manifest and authoring notes are in [docs/ICON_PACKS.md](ICON_PACKS.md).
+File names, the optional `pack.lua` manifest and authoring notes are in [docs/ICON_PACKS.md](docs/ICON_PACKS.md).
 
 ---
 
 ## Contributing
 
-Contributions are welcome — bug fixes, new features, translations, and documentation improvements. See [CONTRIBUTING.md](../CONTRIBUTING.md) for how to get started.
+Contributions are welcome — bug fixes, new features, translations, and documentation improvements. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started.
 
 To report a bug, open an **Issue** and include your KOReader version and device model.
 
@@ -221,4 +222,4 @@ To report a bug, open an **Issue** and include your KOReader version and device 
 
 Copyright (c) 2026 doctorhetfield-cmd
 
-Licensed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later) — see [LICENSE](../LICENSE) for details.
+Licensed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later) — see [LICENSE](LICENSE) for details.

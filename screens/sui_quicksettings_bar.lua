@@ -236,8 +236,8 @@ end
 -- ---------------------------------------------------------------------------
 
 local function labelFor(id)
-    local ok, entry = pcall(function() return _QA().getEntry(id) end)
-    if ok and entry then return entry.label end
+    local ok, label = pcall(function() return _QA().getMenuLabel(id) end)
+    if ok and label then return label end
     return id
 end
 
@@ -779,6 +779,7 @@ local function buildClassicPanel(touch_menu)
 
     local critter = _CritterRow().build(touch_menu, refs, inner_w)
     if critter then
+        table.insert(panel, VerticalSpan:new{ width = Screen:scaleBySize(8) })
         table.insert(panel, CenterContainer:new{
             dimen = Geom:new{ w = panel_w, h = critter:getSize().h },
             critter,
@@ -861,6 +862,20 @@ local function bookMetrics(panel_w)
     }
 end
 
+-- Reading time for `pages` as the statistics plugin formats it; nil when the
+-- plugin is off or has no average yet. getTimeForPages only exists since
+-- KOReader v2025.10: older versions get the same computation from avg_time.
+local function timeForPages(stats, pages)
+    if not stats then return nil end
+    if stats.getTimeForPages then return stats:getTimeForPages(pages) end
+    local avg = stats.avg_time
+    if not (stats.settings and stats.settings.is_enabled) or not avg or avg ~= avg then
+        return nil
+    end
+    local duration_format = G_reader_settings:readSetting("duration_format", "classic")
+    return require("datetime").secondsToClockDuration(duration_format, pages * avg, true)
+end
+
 -- Reading progress of the open document: the current page and page count
 -- (following the page map when the book has one), the progress as a 0–1
 -- fraction, and two functions evaluated on demand: `time_left()`, the
@@ -891,8 +906,7 @@ local function readingProgress(ui)
         pages     = pages,
         fraction  = fraction,
         time_left = function()
-            return ui.statistics
-                and ui.statistics:getTimeForPages(doc:getTotalPagesLeft(pageno))
+            return timeForPages(ui.statistics, doc:getTotalPagesLeft(pageno))
         end,
         book      = function()
             if not book_read then
@@ -1010,11 +1024,14 @@ end
 -- Exit button: the icon of the action buttons followed by the text, in a frame
 -- of their shape. The extra space after the text balances the icon's inner
 -- margin. It activates the reader menu's native "file browser" tab,
--- the single path that honours the configured book-close destination. nil
--- when the menu has no such tab.
+-- the single path that honours the configured book-close destination, also
+-- when the user has hidden that tab from the menu. nil when the menu has no
+-- such tab.
 local function buildBookExitButton(touch_menu, refs, m)
     local tab_index = tabIndexBy(touch_menu, "id", "filemanager")
-    if not tab_index then return nil end
+    local hidden_tab = not tab_index
+        and require("features/sui_menu_hide").findHiddenTab(touch_menu.tab_item_table, "filemanager")
+    if not tab_index and not hidden_tab then return nil end
 
     local spec  = buttonSpec(m.btn_size)
     local label = _("Exit")
@@ -1038,7 +1055,12 @@ local function buildBookExitButton(touch_menu, refs, m)
     table.insert(refs.buttons, {
         widget   = frame,
         callback = function()
-            touch_menu:switchMenuTab(tab_index)
+            if tab_index then
+                touch_menu:switchMenuTab(tab_index)
+            else
+                if touch_menu.touch_menu_callback then touch_menu.touch_menu_callback() end
+                hidden_tab.callback()
+            end
             return true -- the tab callback already closed the menu
         end,
     })
@@ -1481,7 +1503,7 @@ end
 local function actionPool()
     local QA, pool = _QA(), {}
     for _i, id in ipairs(QA.allIds()) do
-        pool[#pool + 1] = { id = id, label = QA.getEntry(id).label }
+        pool[#pool + 1] = { id = id, label = QA.getMenuLabel(id) }
     end
     for _i, id in ipairs(QA.getCustomQAList()) do
         pool[#pool + 1] = { id = id, label = QA.getEntry(id).label }

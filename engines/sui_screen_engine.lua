@@ -1658,10 +1658,11 @@ function ScreenWidget:_buildCtx()
                 elem_order    = SUISettings:readSetting(self._pfx .. "coverdeck_stats_order"),
             },
         }
-        -- Text styles of every module that declares user-selectable text
-        -- elements (M.text_elems).
+        -- Text styles of every enabled module that declares user-selectable
+        -- text elements (M.text_elems). This cache is dropped together with
+        -- the enabled-modules cache.
         for _i, mod in ipairs(Registry.list()) do
-            if mod.text_elems then
+            if Registry.isEnabled(mod, self._pfx) and mod.text_elems then
                 cfg[mod.id] = cfg[mod.id] or {}
                 cfg[mod.id].text = Config.readTextStyles(mod.id, mod.text_elems, self._pfx)
             end
@@ -2031,7 +2032,9 @@ end
 -- — it's a deliberate tap, not a hold) can share the exact same settings
 -- screen.
 -- ---------------------------------------------------------------------------
-function ScreenWidget:_openModuleSettingsFor(mod)
+-- `hold_action`, if given, is what the module's takeHoldAction returned for
+-- the long-press that opened the window: a button beside the layout one.
+function ScreenWidget:_openModuleSettingsFor(mod, hold_action)
     local screen = self
     if not mod then return end
 
@@ -2069,6 +2072,16 @@ function ScreenWidget:_openModuleSettingsFor(mod)
                 end,
                 on_tap = function(ctx)
                     screen:_openBentoSheet(mod, function() win:close() end, ctx.repaint)
+                end,
+            } or nil,
+            left_aux_btn   = hold_action and {
+                glyph  = SUIStyle.icon(hold_action.icon),
+                label  = hold_action.label,
+                on_tap = function(ctx)
+                    hold_action.on_tap(function()
+                        screen:_refreshLiveData()
+                        ctx.repaint()
+                    end)
                 end,
             } or nil,
         }
@@ -2109,13 +2122,15 @@ end
 -- single function knows which module was held (no per-module closure needed).
 -- ---------------------------------------------------------------------------
 function ScreenWidget:_onHoldModRelease(wrapper)
+    local mod    = wrapper._sui_mod
+    -- Taken on every hold so an action never outlives the hold that set it.
+    local hold_action = mod and mod.takeHoldAction and mod.takeHoldAction(self._pfx)
     if not SUISettings:nilOrTrue(self._pfx .. "settings_on_hold") then
         return true
     end
-    local mod    = wrapper._sui_mod
     local screen = wrapper._sui_screen
     if not mod or not screen then return true end
-    screen:_openModuleSettingsFor(mod)
+    screen:_openModuleSettingsFor(mod, hold_action)
     return true
 end
 
@@ -2185,6 +2200,23 @@ function ScreenWidget:_buildModWidget(mod, col_w, ctx, min_h)
     end
     return ModuleChrome.wrap(content, chrome, col_w, (ctx and ctx.landscape_factor) or 1, widget, min_h),
         widget, label_inside
+end
+
+-- True when book module `mod` builds a widget at column width `col_w` with the
+-- current ctx. The trial widget is freed and the covers it queued for
+-- extraction are dropped: the rebuild that follows queues them again.
+function ScreenWidget:_bookModHasItems(mod, col_w)
+    local queued = Config._cover_extract_queue and #Config._cover_extract_queue or 0
+    local widget = self:_buildModWidget(mod, col_w, self._ctx_cache)
+    local queue = Config._cover_extract_queue
+    for i = queue and #queue or 0, queued + 1, -1 do
+        local fp = table.remove(queue, i)
+        Config._cover_extract_pending[fp] = nil
+        Config._cover_extract_specs[fp] = nil
+    end
+    if not widget then return false end
+    widget:free()
+    return true
 end
 
 function ScreenWidget:_makeModWrapper(mod, widget, inner_w)
@@ -2280,29 +2312,40 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         return Config.getBentoSpan(mod_id, self._pfx)
     end
     local mod_col_span = {}
+    -- Modules placed on hidden pages: kept in the layout, not rendered.
+    local hidden_ids = {}
+    local visible_pages = 0
     if layout and type(layout.pages) == "table" then
         for _, page in ipairs(layout.pages) do
-            local page_ids = {}
-            for _, entry in ipairs(page.modules) do
-                -- Accept legacy { id, width } entries and migrate width to settings.
-                local mod_id
-                if type(entry) == "table" then
-                    mod_id = entry.id
-                    if type(entry.width) == "number" and mod_id then
-                        Config.setBentoWidth(entry.width, mod_id, self._pfx)
+            if page.hidden then
+                for _, entry in ipairs(page.modules) do
+                    local mod_id = type(entry) == "table" and entry.id or entry
+                    if mod_id then hidden_ids[mod_id] = true end
+                end
+            else
+                visible_pages = visible_pages + 1
+                local page_ids = {}
+                for _, entry in ipairs(page.modules) do
+                    -- Accept legacy { id, width } entries and migrate width to settings.
+                    local mod_id
+                    if type(entry) == "table" then
+                        mod_id = entry.id
+                        if type(entry.width) == "number" and mod_id then
+                            Config.setBentoWidth(entry.width, mod_id, self._pfx)
+                        end
+                    else
+                        mod_id = entry
                     end
-                else
-                    mod_id = entry
+                    if mod_id then
+                        table.insert(page_ids, mod_id)
+                        local span = _widthOf(mod_id)
+                        mod_col_span[mod_id] = span
+                        layout_fingerprint = layout_fingerprint .. mod_id .. ":" .. tostring(span) .. ","
+                    end
                 end
-                if mod_id then
-                    table.insert(page_ids, mod_id)
-                    local span = _widthOf(mod_id)
-                    mod_col_span[mod_id] = span
-                    layout_fingerprint = layout_fingerprint .. mod_id .. ":" .. tostring(span) .. ","
-                end
+                layout_fingerprint = layout_fingerprint .. "|"
+                table.insert(pages_by_id, page_ids)
             end
-            layout_fingerprint = layout_fingerprint .. "|"
-            table.insert(pages_by_id, page_ids)
         end
     else
         pages_by_id = splitOrderIntoPages(raw_order)
@@ -2341,7 +2384,7 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
 
         local chosen_pages = SUISettings:readSetting(self._pfx .. "homescreen_num_pages")
         if layout and type(layout.pages) == "table" then
-            chosen_pages = #layout.pages
+            chosen_pages = visible_pages
         end
         if chosen_pages and chosen_pages > #pages_of_mods then
             for _ = #pages_of_mods + 1, chosen_pages do
@@ -2353,7 +2396,7 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
         do
             local cd = Registry.get("coverdeck")
             if cd and Registry.isEnabled(cd, self._pfx) then
-                local found = false
+                local found = hidden_ids["coverdeck"] == true
                 for _, pg in ipairs(pages_of_mods) do
                     for _, m in ipairs(pg) do
                         if m.id == "coverdeck" then found = true; break end
@@ -2418,6 +2461,7 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
     self._clock_body_ref    = body
     self._stats_mod_slots   = {}
     self._book_mod_slots    = {}
+    self._book_mod_empty    = {}  -- book mod id -> col_w of a module built with no items
     self._cover_mod_slots   = {}
     self._book_mod_label_slots = {}
     self._clock_is_wrapped  = false
@@ -2466,6 +2510,8 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
                 if content then
                     logger.warn("simpleui: screen (" .. tostring(self._id) .. "): build failed for "
                                 .. tostring(mod.id) .. ": " .. tostring(content))
+                elseif mod.is_book_mod then
+                    self._book_mod_empty[mod.id] = col_w
                 end
                 return nil
             end
@@ -2825,6 +2871,13 @@ function ScreenWidget:_updatePage(keep_cache, books_only, stats_only)
 
 end
 
+-- Queues a repaint of this screen (`refresh`: a refresh type or function)
+-- unless a fullscreen window covers it: a covered screen is not painted and
+-- shows its updated widgets once uncovered.
+function ScreenWidget:_repaintIfShown(refresh)
+    if UI.isUncovered(self) then UIManager:setDirty(self, refresh) end
+end
+
 -- Repaints the screen region occupied by a module slot. The pooled wrapper
 -- carries the module's absolute region; without one (not laid out yet) the
 -- whole screen is repainted.
@@ -2832,9 +2885,9 @@ function ScreenWidget:_setSlotDirty(mod_id, slot)
     local wrapper = self._wrapper_pool and self._wrapper_pool[mod_id]
     local dimen   = (wrapper and wrapper.dimen) or (slot.content and slot.content.dimen)
     if dimen then
-        UIManager:setDirty(self, function() return "ui", dimen end)
+        self:_repaintIfShown(function() return "ui", dimen end)
     else
-        UIManager:setDirty(self, "ui")
+        self:_repaintIfShown("ui")
     end
 end
 
@@ -2934,11 +2987,16 @@ function ScreenWidget:_scheduleDataRefresh(stats_only)
                 local pages = self._enabled_mods_cache and self._enabled_mods_cache.pages_of_mods or {}
                 local shown = { pages[self._current_page] }
                 if _isLandscape() then shown[2] = pages[self._current_page + 1] end
+                -- A module that built with no items only forces the rebuild
+                -- when the authoritative data now gives it some.
                 for _, page_mods in pairs(shown) do
                     for _, mod in ipairs(page_mods) do
                         if mod.is_book_mod and not self._book_mod_slots[mod.id] then
-                            missing_slot = mod.id
-                            break
+                            local empty_w = self._book_mod_empty and self._book_mod_empty[mod.id]
+                            if not empty_w or self:_bookModHasItems(mod, empty_w) then
+                                missing_slot = mod.id
+                                break
+                            end
                         end
                     end
                     if missing_slot then break end
@@ -2946,7 +3004,7 @@ function ScreenWidget:_scheduleDataRefresh(stats_only)
                 if missing_slot then
                     Perf.mark("screen data refresh: full rebuild, no slot for " .. missing_slot)
                     self:_updatePage(false)
-                    UIManager:setDirty(self, "ui")
+                    self:_repaintIfShown("ui")
                 end
             end
 
@@ -3082,7 +3140,7 @@ function ScreenWidget:_refresh(keep_cache, books_only, stats_only, page_turn)
         self:_updatePage(true)
         local flash = page_turn and (_flashAllPages()
             or ((had_covers or self._page_has_covers) and _flashCoverImages()))
-        UIManager:setDirty(self, flash and "flashui" or "ui")
+        self:_repaintIfShown(flash and "flashui" or "ui")
 
         if defer_async then self:_scheduleDataRefresh(stats_only) end
         return
@@ -3104,7 +3162,7 @@ function ScreenWidget:_refresh(keep_cache, books_only, stats_only, page_turn)
         self._refresh_scheduled = false
         if not self._navbar_container then return end
         self:_updatePage(false)
-        UIManager:setDirty(self, "ui")
+        self:_repaintIfShown("ui")
     end)
 end
 
@@ -3221,9 +3279,9 @@ function ScreenWidget:_syncBookModLabel(mod_id)
     if not new_label or new_label == slot.parent[slot.index] then return end
     slot.parent[slot.index] = new_label
     if new_label.dimen then
-        UIManager:setDirty(self, function() return "ui", new_label.dimen, true end)
+        self:_repaintIfShown(function() return "ui", new_label.dimen, true end)
     else
-        UIManager:setDirty(self, "ui")
+        self:_repaintIfShown("ui")
     end
 end
 
@@ -3245,14 +3303,14 @@ function ScreenWidget:_refreshBookModSlot(mod_id)
         slot.widget  = new_widget
         slot.content = new_content
         local rtype = self:_bookModRefreshType(mod_id)
-        UIManager:setDirty(self, function() return rtype, wrapper.dimen, true end)
+        self:_repaintIfShown(function() return rtype, wrapper.dimen, true end)
     else
         if not slot.parent then return false end
         slot.parent[slot.index] = new_widget
         slot.widget  = new_widget
         slot.content = new_content
         local rtype = self:_bookModRefreshType(mod_id)
-        UIManager:setDirty(self, function() return rtype, new_widget.dimen, true end)
+        self:_repaintIfShown(function() return rtype, new_widget.dimen, true end)
     end
     -- The stats updater patches the widget now mounted, not the replaced one.
     local stats_slot = self._stats_mod_slots and self._stats_mod_slots[mod_id]
@@ -3391,7 +3449,7 @@ function ScreenWidget:_scheduleCoverPoll()
                     -- Repaint only when a cover was actually patched in.
                     if dimen and changed then
                         self_ref.dithered = true
-                        UIManager:setDirty(self_ref, function()
+                        self_ref:_repaintIfShown(function()
                             return "ui", dimen, true
                         end)
                     end
@@ -3657,12 +3715,17 @@ end
 
 function ScreenWidget:onSuspend()
     self._suspended = true
+    self._resume_pending = nil
     self:_pauseBackgroundWork()
 end
 
 function ScreenWidget:onResume()
     self._suspended = false
-    if Device.screen_saver_mode then return end
+    if Device.screen_saver_mode then
+        -- A screensaver kept on screen after wakeup: catch up once it closes.
+        self._resume_pending = UI.isScreensaverShown() or nil
+        return
+    end
     -- Parked: the reader owns the screen right now, and nothing here is
     -- visible. Skip the refresh/timer work entirely — _raiseParkedScreen
     -- (infra/sui_patches.lua) already refreshes this same state when the
@@ -3688,6 +3751,16 @@ function ScreenWidget:onResume()
     if ClockMod and Registry.isEnabled(ClockMod, self._pfx) and ClockMod.scheduleRefresh then
         ClockMod.scheduleRefresh(self)
     end
+end
+
+-- Sent while the screensaver is still on the stack: run the deferred wakeup
+-- work on the next tick, once it is gone.
+function ScreenWidget:onOutOfScreenSaver()
+    if not self._resume_pending then return end
+    self._resume_pending = nil
+    UIManager:nextTick(function()
+        if _sget(self._id, "_instance") == self and not self._suspended then self:onResume() end
+    end)
 end
 
 function ScreenWidget:onSetRotationMode(mode)

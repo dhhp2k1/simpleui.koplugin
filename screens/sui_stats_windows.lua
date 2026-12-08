@@ -22,6 +22,7 @@ local _               = require("infra/sui_i18n").translate
 local N_              = require("infra/sui_i18n").ngettext
 local logger          = require("logger")
 local Config          = require("infra/sui_config")
+local Text            = require("infra/sui_text")
 local SUIStyle        = require("features/sui_style")
 local UI              = require("infra/sui_core")
 local SUIStreak       = require("infra/sui_streak")
@@ -347,18 +348,7 @@ local function _fmtDateRange(start_ts, finish_str)
 end
 
 local function _fmtDuration(secs)
-    secs = math.floor(secs or 0)
-    if secs <= 0 then return "0s" end
-    local h = math.floor(secs / 3600)
-    local m = math.floor((secs % 3600) / 60)
-    local s = secs % 60
-    if h > 0 then
-        return string.format("%dh %02dm", h, m)
-    elseif m > 0 then
-        return string.format("%dm %02ds", m, s)
-    else
-        return string.format("%ds", s)
-    end
+    return Text.formatDuration(secs, { seconds = true })
 end
 
 -- Formats a "YYYY-MM-DD" stamp as a short date, and a "YYYY" stamp as is.
@@ -376,7 +366,7 @@ local function _fmtBookRange(book, start_dates)
             return _fmtStamp(book.date_started) .. " \xe2\x80\x93 " .. _fmtStamp(book.date_finished)
         end
         if book.date_finished then return _fmtStamp(book.date_finished) end
-        return _fmtStamp(book.date_started) .. " \xe2\x80\x93"
+        return string.format(_("Started %s"), _fmtStamp(book.date_started))
     end
     -- Preserved books have no file to read dates from; show the year only.
     if not book.filepath then return book.year and tostring(book.year) end
@@ -408,16 +398,30 @@ local function _isValidDateStr(s)
     return month ~= nil
 end
 
--- Applies `mutate(summary)` to the sidecar summary of `filepath` and flushes
--- it, unless `mutate` returns false (nothing to change). The stats provider
--- is then told the book changed, so the counts, the ledger and the screens
+-- Settings object of `filepath`: the reader's live one when the book is open
+-- there (newer than the sidecar on disk, and written back on close), else one
+-- opened from the sidecar. Returns it and whether it is the live one, or nil.
+local function _openBookSettings(filepath)
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    local ui       = ReaderUI and ReaderUI.instance
+    if ui and ui.doc_settings and ui.document and ui.document.file == filepath then
+        return ui.doc_settings, true
+    end
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if not ok_ds then return nil end
+    local ok_open, ds = pcall(DocSettings.open, DocSettings, filepath)
+    if not ok_open or not ds then return nil end
+    return ds, false
+end
+
+-- Applies `mutate(summary)` to the summary of `filepath` and flushes it,
+-- unless `mutate` returns false (nothing to change). The stats provider is
+-- then told the book changed, so the counts, the ledger and the screens
 -- follow the edit.
 local function _updateSummary(filepath, mutate)
     if not filepath then return false end
-    local ok_ds, DocSettings = pcall(require, "docsettings")
-    if not ok_ds then return false end
-    local ok_open, ds = pcall(DocSettings.open, DocSettings, filepath)
-    if not ok_open or not ds then return false end
+    local ds, live = _openBookSettings(filepath)
+    if not ds then return false end
 
     local summary = ds:readSetting("summary") or {}
     if mutate(summary) ~= false then
@@ -426,7 +430,9 @@ local function _updateSummary(filepath, mutate)
     end
 
     local SP = package.loaded["modules/module_stats_provider"]
-    if SP and SP.bookChanged then SP.bookChanged(filepath) end
+    if SP and SP.bookChanged then
+        SP.bookChanged(filepath, { doc_settings = live and ds or nil })
+    end
     return true
 end
 
@@ -452,6 +458,25 @@ local function _writeSummaryExclude(filepath, excluded)
     return _updateSummary(filepath, function(summary)
         summary.exclude_from_goals = excluded and true or nil
     end)
+end
+
+-- Sets the book's status to "reading" the way KOReader's status buttons do,
+-- so it leaves the finished books.
+local function _markBookReading(filepath)
+    if not filepath then return false end
+    local ds, live = _openBookSettings(filepath)
+    if not ds then return false end
+
+    local summary = ds:readSetting("summary") or {}
+    summary.status = "reading"
+    require("apps/filemanager/filemanagerutil").saveSummary(ds, summary)
+    require("ui/widget/booklist").setBookInfoCacheProperty(filepath, "status", "reading")
+
+    local SP = package.loaded["modules/module_stats_provider"]
+    if SP and SP.bookChanged then
+        SP.bookChanged(filepath, { doc_settings = live and ds or nil, status_changed = true })
+    end
+    return true
 end
 
 -- Removes keys from the summary (used by the Reset button to revert to the
@@ -735,30 +760,85 @@ function StatsWindows.showFinishedBooksDialog(opts)
         })
     end
 
+    -- Action sheet of a book tracked from its file, or of one whose file is
+    -- gone: goal exclusion, toggled in place, and removal from the finished
+    -- books, confirmed once the sheet has closed.
+    local function showBookActions(book, reload)
+        local ActionSheet = require("engines/sui_action_sheet")
+        local excluded    = book.exclude_from_goals and true or false
+        local sheet, sections
+
+        local function setExcluded(value)
+            if book.filepath then
+                _writeSummaryExclude(book.filepath, value)
+            else
+                SP.setGoneBookExcluded(book.md5, value)
+            end
+            excluded = value
+            reload()
+            sheet:update{ sections = sections() }
+        end
+
+        local function remove()
+            if book.filepath then
+                if _markBookReading(book.filepath) then reload() end
+            else
+                SP.removeGoneBook(book.md5)
+                reload()
+            end
+        end
+
+        function sections()
+            return { ActionSheet.list{
+                {
+                    text     = _("Exclude from goals"),
+                    sui_icon = "goal",
+                    toggle   = excluded,
+                    callback = function() setExcluded(not excluded) end,
+                },
+                {
+                    text     = _("Remove from finished books"),
+                    sui_icon = "delete",
+                    callback = function()
+                        sheet:close()
+                        require("features/dialogs/sui_dialogs").confirm{
+                            text        = book.filepath
+                                and _("Remove this book from the finished books? Its status will be set to reading.")
+                                or  _("Remove this book from the finished books? Its file is no longer on the device."),
+                            ok_text     = _("Remove"),
+                            cancel_text = _("Cancel"),
+                            ok_callback = remove,
+                        }
+                    end,
+                },
+            } }
+        end
+
+        sheet = ActionSheet.show{
+            name     = "sui_win_finished_book",
+            sections = sections(),
+        }
+    end
+
+    -- Subtitle of a book row: completion dates first, so they stay visible
+    -- when the line is truncated, then authors and the exclusion mark.
+    local function bookSubtitle(book)
+        local parts = {}
+        parts[#parts + 1] = book_date_range[book.key]
+        if book.authors and book.authors ~= "" then parts[#parts + 1] = book.authors end
+        if book.exclude_from_goals then parts[#parts + 1] = _("Excluded") end
+        return table.concat(parts, " · ")
+    end
+
     local function buildListScreen(ctx)
         local inner_w = ctx.inner_w
         local rows = {}
         local reload = reloaderFor(ctx)
         for _i, book in ipairs(books_by_year[selected_year] or {}) do
-            local date_range = book_date_range[book.key] or "\xe2\x80\x93"
-            local sub_text
-            if book.authors and book.authors ~= "" then
-                if book.exclude_from_goals then
-                    sub_text = string.format("%s · %s", book.authors, _("Excluded"))
-                else
-                    sub_text = book.authors
-                end
-            else
-                if book.exclude_from_goals then
-                    sub_text = _("Excluded")
-                end
-            end
-
             local row = {
                 inner_w      = inner_w,
                 title        = book.title,
-                subtitle     = sub_text,
-                right_value  = date_range,
+                subtitle     = bookSubtitle(book),
                 dim_only     = book.exclude_from_goals,
                 show_chevron = book.filepath ~= nil or book.manual,
                 separator    = true,
@@ -766,18 +846,22 @@ function StatsWindows.showFinishedBooksDialog(opts)
             if book.count then
                 -- Books entered as a plain number: one row standing for all of them.
                 row.title       = _("Manual Yearly Count")
+                row.subtitle    = nil
                 row.right_value = string.format(N_("%d book", "%d books", book.count), book.count)
                 row.on_tap      = function() ManualBooks.showCountDialog(book.year, reload) end
             elseif book.manual then
                 row.on_tap = function() ManualBooks.showBookDialog(book, reload) end
-            elseif book.filepath then
-                row.on_tap = function()
-                    local d, err = _fetchBookStatsData(book)
-                    if not d then
-                        UI.Notify.toast(err or _("Unknown error."))
-                        return
+            else
+                row.on_delete = function() showBookActions(book, reload) end
+                if book.filepath then
+                    row.on_tap = function()
+                        local d, err = _fetchBookStatsData(book)
+                        if not d then
+                            UI.Notify.toast(err or _("Unknown error."))
+                            return
+                        end
+                        ctx.push("book_stats", { book = book, stats = d })
                     end
-                    ctx.push("book_stats", { book = book, stats = d })
                 end
             end
             rows[#rows + 1] = SUIWindow.ListRow(row)
@@ -879,7 +963,7 @@ function StatsWindows.showFinishedBooksDialog(opts)
                 radius         = ctx.SZ(Screen:scaleBySize(12)),
                 padding        = 0, margin = 0,
                 _CenterContainer:new{
-                    dimen = Geom:new{ w = w, h = cg.cell_h },
+                    dimen = Geom:new{ w = w - 2 * SUIStyle.BORDER_SZ, h = cg.cell_h },
                     vg,
                 },
             }
@@ -988,7 +1072,8 @@ function StatsWindows.showFinishedBooksDialog(opts)
         local lbl_face   = Font:getFace(SUIStyle.FACE_REGULAR, ctx.SZ(SUIStyle.FS_BODY))
         local val_face   = Font:getFace(SUIStyle.FACE_REGULAR, ctx.SZ(SUIStyle.FS_BODY))
         local ICON_W     = ctx.SZ(Screen:scaleBySize(36))
-        local row_inner  = inner_w - 2 * PAD_H
+        -- The rows sit inside the block's border on both sides.
+        local row_inner  = inner_w - 2 * PAD_H - 2 * SUIStyle.BORDER_SZ
 
         local function makeIconRow(icon_glyph, label, value_str, on_tap)
             local val_w = ctx.SZ(Screen:scaleBySize(160))
@@ -1154,18 +1239,6 @@ function StatsWindows.showFinishedBooksDialog(opts)
                     SUIStyle.icon("highlights"), _("Highlights"), tostring(d.highlights), on_tap_highlights,
                     SUIStyle.icon("notes"),      _("Notes"),      tostring(d.notes),      on_tap_notes
                 ),
-                makeRowSep(),
-                makeIconRow(
-                    SUIStyle.selectionIcon(false, book.exclude_from_goals),
-                    _("Exclude from goals"),
-                    book.exclude_from_goals and _("Yes") or _("No"),
-                    function()
-                        local next_val = not book.exclude_from_goals
-                        book.exclude_from_goals = next_val and true or nil
-                        _writeSummaryExclude(fp, book.exclude_from_goals)
-                        ctx.repaint()
-                    end
-                ),
             },
         }
 
@@ -1289,6 +1362,7 @@ end
 -- Insights and Streak windows read their daily history from, taken once per
 -- window session.
 local _ri_cache   = {}
+local _ri_activity = {}   -- year -> books and pages per month (SP.getYearActivity), false when unreadable
 local _ri_streaks = nil
 local _ledger     = nil
 
@@ -1361,11 +1435,9 @@ local function _riGetStreaks()
     do
         -- ── Day streaks ──────────────────────────────────────────────────
         -- The ledger's active dates are the days with reading time (rows with
-        -- duration > 0, so a crash/force-close leaves no gap), exactly like
-        -- module_stats_provider.lua's fetchStreak — needed so the two "current
-        -- streak" sources this window and the homescreen card both ultimately
-        -- feed into sui_streak.computeCurrentDayStreak() actually agree on the
-        -- same set of "active" dates, not just share the same walk function.
+        -- duration > 0, so a crash/force-close leaves no gap). The homescreen
+        -- card (module_stats_provider.lua's fetchStreak) reads the same ledger,
+        -- so both feed the same days into sui_streak.computeCurrentDayStreak().
         local dates = ledger:activeDates()
 
         local function parseDateYMD(s)
@@ -1405,7 +1477,7 @@ local function _riGetStreaks()
         end
 
         local today     = os.date("%Y-%m-%d")
-        local yesterday = os.date("%Y-%m-%d", os.time() - 86400)
+        local yesterday = SUIStreak.prevDay(today)
 
         local day_streaks = computeStreak(dates,
             isConsecDay,
@@ -1449,7 +1521,8 @@ local function _riGetStreaks()
         end
 
         local cur_wk  = os.date("%G-%V")
-        local last_wk = os.date("%G-%V", os.time() - 7 * 86400)
+        local now_t   = os.date("*t")
+        local last_wk = os.date("%G-%V", os.time{ year = now_t.year, month = now_t.month, day = now_t.day - 7, hour = 12 })
 
         -- Week streak entries use {first_ts, last_ts}, so indices differ.
         -- Adapt computeStreak: entries[i][1]=first_ts for is_current, [2]=last_ts for best_end.
@@ -1493,13 +1566,18 @@ end
 
 -- Returns { seconds=N, pages=N } for the reading done since midnight today.
 -- Re-fetched every time the page is built (cheap: two small aggregate queries).
+-- Local midnight `day_offset` days from today, built from the date fields so a
+-- DST change cannot shift it.
+local function _localMidnight(day_offset)
+    local t = os.date("*t")
+    return os.time{ year = t.year, month = t.month, day = t.day + day_offset, hour = 0 }
+end
+
 local function _riGetTodayStats()
     local default = { seconds = 0, pages = 0 }
     return _withStatsDb(default, function(conn)
         local s = { seconds = 0, pages = 0 }
-        local now_ts  = os.time()
-        local now_t   = os.date("*t")
-        local midnight = now_ts - (now_t.hour * 3600 + now_t.min * 60 + now_t.sec)
+        local midnight = _localMidnight(0)
         _withStmt(conn, string.format([[
                 SELECT count(DISTINCT page || '@' || id_book), sum(duration)
                 FROM page_stat_data
@@ -1520,11 +1598,8 @@ local function _riGetThisWeekStats()
     local default = { seconds = 0, pages = 0 }
     local r = _withStatsDb(default, function(conn)
         local s = { seconds = 0, pages = 0 }
-        local now_ts  = os.time()
-        local now_t   = os.date("*t", now_ts)
-        local midnight  = now_ts - (now_t.hour * 3600 + now_t.min * 60 + now_t.sec)
-        local days_since_monday = (now_t.wday + 5) % 7
-        local week_start = midnight - days_since_monday * 86400
+        local days_since_monday = (os.date("*t").wday + 5) % 7
+        local week_start = _localMidnight(-days_since_monday)
         _withStmt(conn, string.format([[
             WITH day_buckets AS (
                 SELECT sum(duration) AS sd, count(DISTINCT page || '@' || id_book) AS pg
@@ -1579,10 +1654,7 @@ local function _riGetLastWeekStats()
     local default = { total_seconds = 0, total_pages = 0, avg_seconds = 0, avg_pages = 0 }
     local r = _withStatsDb(default, function(conn)
         local res       = { total_seconds = 0, total_pages = 0, avg_seconds = 0, avg_pages = 0 }
-        local now_ts    = os.time()
-        local now_t     = os.date("*t")
-        local midnight  = now_ts - (now_t.hour * 3600 + now_t.min * 60 + now_t.sec)
-        local week_start = midnight - 6 * 86400
+        local week_start = _localMidnight(-6)
         _withStmt(conn, string.format([[
                 WITH day_buckets AS (
                     SELECT
@@ -1638,19 +1710,21 @@ end
 
 -- Returns a formatted string for a duration in seconds: "Xh Ym" / "Xm" / "0h"
 local function _riFmtHours(secs)
-    secs = math.floor(secs or 0)
-    if secs < 60 then return "0h" end
-    local h = math.floor(secs / 3600)
-    local m = math.floor((secs % 3600) / 60)
-    if h > 0 and m > 0 then return string.format("%dh %dm", h, m)
-    elseif h > 0          then return string.format("%dh", h)
-    else                       return string.format("%dm", m) end
+    if (secs or 0) < 60 then return string.format(_("%dh"), 0) end
+    return Text.formatDuration(secs)
 end
 
--- Formats a timestamp (unix) into a short locale-independent date string.
+-- Formats a timestamp (unix) into a short date string via a {token} template,
+-- so translations can reorder the parts.
 local function _riFmtDate(ts)
     if not ts or ts <= 0 then return "–" end
-    return os.date("%d %b '%y", ts)
+    local t = os.date("*t", ts)
+    local parts = {
+        day2        = string.format("%02d", t.day),
+        month_short = DateNames.monthShort()[t.month],
+        year2       = string.format("%02d", t.year % 100),
+    }
+    return (_("{day2} {month_short} '{year2}"):gsub("{([%w_]+)}", parts))
 end
 
 -- Formats a large integer with thousands separator (e.g. 1234 → "1,234").
@@ -1754,8 +1828,27 @@ end
 
 local function _riClearCache()
     _ri_cache   = {}
+    _ri_activity = {}
     _ri_streaks = nil
     _ledger     = nil
+end
+
+-- Books finished and pages read per month of `year`, nil when the statistics
+-- cannot be read.
+local function _riGetActivity(year)
+    if _ri_activity[year] == nil then
+        _ri_activity[year] = _withStatsDb(nil, function(conn)
+            return require("modules/module_stats_provider").getYearActivity(conn, year)
+        end) or false
+    end
+    return _ri_activity[year] or nil
+end
+
+-- Years the books and pages picker offers: those of the recorded reading and
+-- those books were finished in.
+local function _riGetActivityYears(year_range)
+    local first, last = require("modules/module_stats_provider").getFinishedYears()
+    return math.min(year_range.min_year, first), math.max(year_range.max_year, last)
 end
 
 local function _riGetOrFetchYear(year)
@@ -1793,6 +1886,9 @@ function StatsWindows.showReadingInsightsWindow(opts)
     local year_range = _riGetYearRange()
     -- Start at the most recent year with data.
     local selected_year = year_range.max_year
+    -- The year of the books and pages chart, picked apart from the one above.
+    local activity_year = selected_year
+    local activity_min, activity_max = _riGetActivityYears(year_range)
 
     -- Pre-load the initial year's data before opening so there is no blank
     -- flash on first render.
@@ -1827,9 +1923,7 @@ function StatsWindows.showReadingInsightsWindow(opts)
         local card_w    = Frames.cardWidth(inner_w)
         local content_w = Frames.contentWidth(inner_w, SZ)
 
-        local function timeStr(secs)
-            return secs < 60 and "0m" or _riFmtHours(secs)
-        end
+        local timeStr = Text.formatDuration
 
         local function setYear(year)
             selected_year = year
@@ -1939,6 +2033,25 @@ function StatsWindows.showReadingInsightsWindow(opts)
         end
         -- The dropdown picks the year of the tiles and the chart: they stay on one page.
         category(_("By year"), { Frames.stack{ SZ = SZ, children = year } })
+
+        -- Its own year dropdown, kept on a page with the card.
+        local activity = InsightsCharts.yearActivity{
+            inner_w = content_w, avail_h = avail_h, SZ = SZ, activity = _riGetActivity(activity_year),
+        }
+        category(_("Books and pages"), { Frames.stack{ SZ = SZ, children = {
+            SUIWindow.PeriodDropdown{
+                inner_w   = card_w,
+                options   = _yearOptions(activity_min, activity_max),
+                selected  = activity_year,
+                on_select = function(year)
+                    activity_year = year
+                    ctx.repaint()
+                end,
+            },
+            Frames.card{
+                w = card_w, SZ = SZ, title = activity.title, icon = activity.icon, content = activity.content,
+            },
+        } } })
 
         return Frames.flow{ inner_w = inner_w, SZ = SZ, max_h = avail_h, categories = categories }
     end
@@ -2151,10 +2264,13 @@ function StatsWindows.showStreakManagerWindow(opts)
         -- never an arbitrary past day, so at most one cell in the whole
         -- calendar is ever tappable for this.
         local freezes_available   = freeze_mode_on and SUIStreak.getFreezesAvailable() or 0
-        local yest_t              = freeze_mode_on and os.date("*t", os.time() - 86400) or nil
-        local yest_str            = freeze_mode_on and os.date("%Y-%m-%d", os.time() - 86400) or nil
+        local today_t             = os.date("*t")
+        -- Noon of yesterday: a DST change cannot move it to another day.
+        local yest_ts             = os.time{ year = today_t.year, month = today_t.month, day = today_t.day - 1, hour = 12 }
+        local yest_t              = freeze_mode_on and os.date("*t", yest_ts) or nil
+        local yest_str            = freeze_mode_on and os.date("%Y-%m-%d", yest_ts) or nil
         local yest_active         = freeze_mode_on and _smGetRealActivityFor(yest_str) or false
-        local day_before_active   = freeze_mode_on and _smGetRealActivityFor(os.date("%Y-%m-%d", os.time() - 2 * 86400)) or false
+        local day_before_active   = freeze_mode_on and _smGetRealActivityFor(SUIStreak.prevDay(yest_str)) or false
         local yest_already_frozen = freeze_mode_on and SUIStreak.isDateFrozen(yest_str) or false
         -- gap_eligible: is yesterday specifically the one missed day (real
         -- activity the day before yesterday, none yesterday, not already
@@ -2206,7 +2322,7 @@ function StatsWindows.showStreakManagerWindow(opts)
             local Dialogs = require("features/dialogs/sui_dialogs")
             Dialogs.confirm{
                 text = string.format(_("You have %d freeze(s) available.\nUse one to cover %s?"),
-                           freezes_available, _riFmtDate(os.time() - 86400)),
+                           freezes_available, _riFmtDate(yest_ts)),
                 ok_text     = _("Use freeze"),
                 ok_callback = useFreeze,
             }
@@ -2510,8 +2626,8 @@ function StatsWindows.showBookStatsFromFile(opts)
     local ok_ds, DocSettings = pcall(require, "docsettings")
     if ok_ds and DocSettings and DocSettings.hasSidecarFile
        and DocSettings:hasSidecarFile(filepath) then
-        local ok_open, ds = pcall(function() return DocSettings:open(filepath) end)
-        if ok_open and ds then
+        local ds, live = _openBookSettings(filepath)
+        if ds then
             local doc_props = ds:readSetting("doc_props")
             if doc_props then
                 book.title   = doc_props.title
@@ -2531,7 +2647,7 @@ function StatsWindows.showBookStatsFromFile(opts)
                 end
                 book.exclude_from_goals = summary.exclude_from_goals
             end
-            pcall(function() ds:close() end)
+            if not live then pcall(function() ds:close() end) end
         end
     end
     if not book.title or book.title == "" then
@@ -2611,7 +2727,7 @@ function StatsWindows.showBookStatsFromFile(opts)
                 radius     = ctx.SZ(Screen:scaleBySize(12)),
                 padding    = 0, margin = 0,
                 _CenterContainer:new{
-                    dimen = Geom:new{ w = w, h = cell_h },
+                    dimen = Geom:new{ w = w - 2 * SUIStyle.BORDER_SZ, h = cell_h },
                     vg,
                 },
             }
@@ -2713,7 +2829,8 @@ function StatsWindows.showBookStatsFromFile(opts)
         local lbl_face  = Font:getFace(SUIStyle.FACE_REGULAR, ctx.SZ(SUIStyle.FS_BODY))
         local val_face  = Font:getFace(SUIStyle.FACE_REGULAR, ctx.SZ(SUIStyle.FS_BODY))
         local ICON_W    = ctx.SZ(Screen:scaleBySize(36))
-        local row_inner = inner_w - 2 * PAD_H
+        -- The rows sit inside the block's border on both sides.
+        local row_inner = inner_w - 2 * PAD_H - 2 * SUIStyle.BORDER_SZ
 
         local function makeIconRow(icon_glyph, label, value_str, on_tap)
             local val_w = ctx.SZ(Screen:scaleBySize(160))

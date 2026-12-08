@@ -70,10 +70,24 @@ local _CENTER_W_MIN  = Screen:scaleBySize(60)  -- floor so covers never collapse
 -- character budget rather than TextWidget's max_width +
 -- truncate_with_ellipsis, which remeasures glyph-by-glyph against the
 -- font on every call.
-local _AVG_CHAR_WIDTH_RATIO = 0.55  -- rough glyph-advance-to-font-size ratio
+local _AVG_CHAR_WIDTH_RATIO = 0.55 -- rough glyph-advance-to-font-size ratio
+local _ALPHA_CHAR_WIDTH_RATIO = 0.65 -- Greek, Cyrillic, Arabic, Indic, ...
+local _WIDE_CHAR_WIDTH_RATIO  = 1.0  -- CJK, kana, hangul, fullwidth
+
+-- Width ratio from UTF-8 lead bytes. Latin accents (C3-CC), Vietnamese
+-- (E1 B8-BB) and general punctuation (E2) keep the Latin ratio.
+local function charWidthRatio(s)
+    if not s then return _AVG_CHAR_WIDTH_RATIO end
+    if s:find("[\227-\255]") then return _WIDE_CHAR_WIDTH_RATIO end
+    if s:find("[\205-\224]")
+        or s:find("\225[\128-\183\188-\191]") then
+        return _ALPHA_CHAR_WIDTH_RATIO
+    end
+    return _AVG_CHAR_WIDTH_RATIO
+end
 
 local function truncateToWidth(s, face, max_px)
-    return Text.truncate(s, math.floor(max_px / (face.size * _AVG_CHAR_WIDTH_RATIO)))
+    return Text.truncate(s, math.floor(max_px / (face.size * charWidthRatio(s))))
 end
 
 -- ---------------------------------------------------------------------------
@@ -537,8 +551,21 @@ local function tiltEntry(slot, key, source, revision, render)
         return nil
     end
 
+    -- The inverted blit of night mode only accepts buffers of the screen's type.
+    local screen_type = Screen.bb and Screen.bb:getType()
+    if screen_type and warped.bb:getType() ~= screen_type then
+        local ok_nt, native = pcall(Blitbuffer.new, w, h, screen_type)
+        if not (ok_nt and native) then
+            pcall(warped.bb.free, warped.bb)
+            return nil
+        end
+        native:blitFrom(warped.bb, 0, 0, 0, 0, w, h)
+        pcall(warped.bb.free, warped.bb)
+        warped.bb = native
+    end
+
     warped.revision = revision
-    _tilt_cache:put(key, warped, Memory.bbBytes(warped))
+    _tilt_cache:put(key, warped, Memory.bbBytes(warped.bb))
     return warped
 end
 

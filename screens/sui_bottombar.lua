@@ -71,7 +71,7 @@ local function _QARenderer()
 end
 
 -- Lazy reference to sui_core — provides UI.wrapDimmable, used to render an
--- action's on/off state (e.g. wifi_toggle, night_mode) the same way every
+-- action's on/off state (e.g. wifi_toggle) the same way every
 -- other QA consumer does. Loaded on first use to avoid a circular require.
 local function _UI()
     return package.loaded["infra/sui_core"] or require("infra/sui_core")
@@ -772,7 +772,7 @@ local function _showNavbarSettingsWindow(plugin)
     local SUIWindow = require("engines/sui_window")
 
     local function buildRoot(ctx)
-        if not plugin._makeNavbarMenu then plugin:addToMainMenu({}) end
+        plugin:_ensureMenus()
         local ctx_menu = SUIWindow.makeCtxMenu(ctx)
         return SUIWindow.MenuTable{
             items          = plugin._makeNavbarMenu(ctx_menu),

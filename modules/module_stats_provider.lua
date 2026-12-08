@@ -12,9 +12,11 @@
 -- DB roundtrips per cold-cache call: 3
 --   Query 1a — per-day buckets over the last ~month: today/week/rolling-7-day/
 --     month, seconds and pages.
---   Query 1b — duration sums for the year and all-time windows.
---   Query 2  — streak (recent distinct active dates + freeze-aware walk); the
---     same dates give the last-7-days dots, so they cost no extra query.
+--   Query 1b — duration sums for the year and all-time windows, and the page
+--     turns of all time and of today.
+--   Query 2  — streak: active days from the stats ledger (one index-only
+--     validation query plus today's rows) + freeze-aware walk; the same days
+--     give the recent-days dots and the longest streak.
 -- Reading sessions (see SP.getSessionRecords), the chart data (see
 --   SP.getChartData) and the year data (see SP.getYearData) are separate,
 --   on-demand queries.
@@ -95,6 +97,8 @@ local function _persistStaleStats(state)
         month_pages   = state.month_pages,
         year_secs     = state.year_secs,
         total_secs    = state.total_secs,
+        total_turns   = state.total_turns,
+        today_turns   = state.today_turns,
         streak        = state.streak,
         streak_week   = state.streak_week,
         longest_streak = state.longest_streak,
@@ -149,7 +153,7 @@ end
 --     true trailing window, independent of week_date, to match the Reading
 --     Stats window's own rolling average.
 -- ---------------------------------------------------------------------------
-local function fetchTimeSeries(conn, window_since, year_start,
+local function fetchTimeSeries(conn, window_since, year_start, today_start,
                                today_str, week_date, month_date, rolling7_date)
     local r = {
         today_secs     = 0,
@@ -164,6 +168,8 @@ local function fetchTimeSeries(conn, window_since, year_start,
         month_pages    = 0,
         year_secs      = 0,
         total_secs     = 0,
+        total_turns    = 0,
+        today_turns    = 0,
     }
 
     local ok, err = pcall(function()
@@ -209,13 +215,17 @@ local function fetchTimeSeries(conn, window_since, year_start,
         local rl = conn:exec(string.format([[
             SELECT
                 COALESCE(sum(CASE WHEN start_time >= %d THEN duration ELSE 0 END), 0),
-                COALESCE(sum(duration), 0)
+                COALESCE(sum(duration), 0),
+                count(*),
+                COALESCE(sum(CASE WHEN start_time >= %d THEN 1 ELSE 0 END), 0)
             FROM page_stat_data
             WHERE duration > 0;
-        ]], year_start))
+        ]], year_start, today_start))
         if rl and rl[1] and rl[1][1] then
             r.year_secs  = rownum(rl[1][1])
             r.total_secs = rownum(rl[2] and rl[2][1])
+            r.total_turns = rownum(rl[3] and rl[3][1])
+            r.today_turns = rownum(rl[4] and rl[4][1])
         end
         Perf.mark("stats: year/total query done")
     end)
@@ -229,63 +239,45 @@ end
 -- ---------------------------------------------------------------------------
 -- Query 2: reading streak.
 --
--- Only the trailing run of consecutive active days matters, so the distinct
--- active dates are fetched for a bounded recent window and merged with any
--- Streak Manager frozen dates before handing off to sui_streak's shared walk
--- (also used by sui_stats_windows' Reading Insights window) — frozen days
--- are never written into page_stat_data itself.
---
--- The window starts at STREAK_FIRST_WINDOW_DAYS and grows by
--- STREAK_WINDOW_GROWTH while the run reaches the window's oldest day (the
--- run may extend further back), until it ends inside the window or the whole
--- table is covered.
---
--- Queried against page_stat_data directly, bounded on the indexed start_time
--- column; duration > 0 excludes zero-duration rows (e.g. a crash/force-close).
--- today_str/yesterday_str are passed in, so this makes no os.date calls of
--- its own.
---
--- Also returns the state of each of the last STREAK_DOTS_DAYS days, oldest first
--- (the last entry is today): "read", "frozen" (covered by a spent freeze) or
--- "none". `week_dates` are those dates, pre-computed by SP.get(). Every window
--- reaches back at least 90 days, so the dates are always inside it.
+-- The active days (days with reading time, so a crash/force-close leaves no
+-- gap) come from the stats ledger (infra/sui_stats_ledger), the same source as
+-- the Streak Manager calendar and the Reading Insights window: a day keeps the
+-- label it was recorded with, even after the UTC offset changes. They are
+-- merged with any Streak Manager frozen dates before handing off to
+-- sui_streak's shared walk — frozen days are never written into
+-- page_stat_data itself.
 -- ---------------------------------------------------------------------------
-local STREAK_FIRST_WINDOW_DAYS = 90
-local STREAK_WINDOW_GROWTH     = 4
-local STREAK_DOTS_DAYS         = 14
+local STREAK_DOTS_DAYS = 14
 
-local function fetchStreak(conn, today_str, yesterday_str, start_today, week_dates)
+-- "YYYY-MM-DD" of every day with reading time, newest first; nil when the
+-- ledger cannot be read.
+local function fetchActiveDays(conn)
+    local ledger = require("infra/sui_stats_ledger").get(conn)
+    if not ledger then return nil end
+    local days = {}
+    for i, e in ipairs(ledger:activeDates()) do days[i] = e[1] end
+    return days
+end
+
+-- Current streak, plus the state of each of the last STREAK_DOTS_DAYS days,
+-- oldest first (the last entry is today): "read", "frozen" (covered by a spent
+-- freeze) or "none". `week_dates` are those dates, pre-computed by SP.get().
+local function fetchStreak(active, today_str, week_dates)
     local streak = 0
     local week
     local ok, err = pcall(function()
         local SF = _getStreakFreeze()
-        if not (SF and SF.computeCurrentDayStreak) then return end
+        if not (active and SF and SF.computeCurrentDayStreak) then return end
         local frozen = SF.getFrozenDatesInRange and SF.getFrozenDatesInRange(nil, nil) or {}
-
-        local window_days = STREAK_FIRST_WINDOW_DAYS
-        while true do
-            local since = math.max(0, start_today - window_days * 86400)
-            local rw = conn:exec(string.format([[
-                SELECT DISTINCT date(start_time, 'unixepoch', 'localtime')
-                FROM page_stat_data
-                WHERE start_time >= %d AND duration > 0;
-            ]], since))
-            local active = rw and rw[1] or {}
-            streak = SF.computeCurrentDayStreak(active, {
-                frozen_dates = frozen,
-                today        = today_str,
-                yesterday    = yesterday_str,
-            })
-            week = {}
-            local state_of = {}
-            for _, d in ipairs(frozen) do state_of[d] = "frozen" end
-            for _, d in ipairs(active) do state_of[d] = "read" end
-            for i, d in ipairs(week_dates) do week[i] = state_of[d] or "none" end
-            -- Complete once the run ends at least a day inside the window
-            -- (the slack absorbs day-length drift) or nothing older exists.
-            if since == 0 or streak < window_days - 1 then break end
-            window_days = window_days * STREAK_WINDOW_GROWTH
-        end
+        streak = SF.computeCurrentDayStreak(active, {
+            frozen_dates = frozen,
+            today        = today_str,
+        })
+        local state_of = {}
+        for _, d in ipairs(frozen) do state_of[d] = "frozen" end
+        for _, d in ipairs(active) do state_of[d] = "read" end
+        week = {}
+        for i, d in ipairs(week_dates) do week[i] = state_of[d] or "none" end
     end)
     if not ok then
         logger.warn("simpleui: stats_provider: fetchStreak failed: " .. tostring(err))
@@ -295,17 +287,12 @@ end
 
 -- Longest run of consecutive active days in the whole history (frozen days
 -- count, like in the current streak). Nil when it cannot be computed.
-local function fetchLongestStreak(conn)
+local function fetchLongestStreak(active)
     local longest
     local ok, err = pcall(function()
         local SF = _getStreakFreeze()
-        if not (SF and SF.computeLongestDayStreak) then return end
-        local rw = conn:exec([[
-            SELECT DISTINCT date(start_time, 'unixepoch', 'localtime')
-            FROM page_stat_data
-            WHERE duration > 0;
-        ]])
-        longest = SF.computeLongestDayStreak(rw and rw[1] or {}, {
+        if not (active and SF and SF.computeLongestDayStreak) then return end
+        longest = SF.computeLongestDayStreak(active, {
             frozen_dates = SF.getFrozenDatesInRange and SF.getFrozenDatesInRange(nil, nil) or {},
         })
     end)
@@ -319,7 +306,9 @@ end
 -- Finished books
 --
 -- Every "books finished" figure and list comes from the FinishedBooks ledger
--- (infra/sui_store), keyed by partial md5. The ledger is kept current by
+-- (infra/sui_store), keyed by partial md5. A book is matched by its file path
+-- first, so two files sharing a partial md5 keep separate entries. The
+-- ledger is kept current by
 -- SP.bookChanged() and SP.syncBook(), called from every flow that changes a
 -- book's state, and is reconciled against the sidecars of the books in the
 -- reading history once a day, so that changes made outside the plugin are
@@ -329,7 +318,9 @@ end
 -- Entry fields returned by SP.getFinishedBooks():
 --   key                 unique id: the file path, or "md5:<md5>" when gone
 --   filepath            nil when the file is gone
---   title, authors, md5
+--   title, authors
+--   md5                 ledger key: the partial md5, "#<n>"-suffixed when
+--                       a different book holds the same md5
 --   year                completion year (integer) or nil when unknown
 --   date_started, date_finished   "YYYY-MM-DD" strings or nil
 --   exclude_from_goals  true for books left out of the counts
@@ -393,15 +384,42 @@ local function _isFullDate(stamp)
 end
 
 local function _findByPath(books, fp)
-    for md5, entry in pairs(books) do
-        if entry.path == fp and not entry.gone then return md5, entry end
+    for key, entry in pairs(books) do
+        if entry.path == fp and not entry.gone then return key, entry end
     end
 end
 
--- The ledger entry of a book: by md5 when known, else by its file path.
-local function _findEntry(books, fp, md5)
-    if md5 and books[md5] then return md5, books[md5] end
-    return _findByPath(books, fp)
+-- Whether `entry`, found under the partial md5 of the book at `fp` (sidecar
+-- fields in `view`), stands for a different book: another file still on the
+-- device, or a file no longer there whose title and authors both differ. An
+-- entry whose file is gone and that shares either is the same book, moved.
+local function _isOtherBook(entry, fp, view)
+    if entry.path == fp then return false end
+    if not entry.gone and entry.path and lfs.attributes(entry.path, "mode") == "file" then
+        return true
+    end
+    local title = view.title or fp:match("[^/]+$") or fp
+    return entry.title ~= nil and entry.title ~= "" and entry.title ~= title
+        and entry.authors ~= (view.authors or "")
+end
+
+-- The ledger entry of the book at `fp`: by its file path, else by its md5
+-- unless that entry stands for a different book.
+local function _findEntry(books, fp, view)
+    local key, entry = _findByPath(books, fp)
+    if key then return key, entry end
+    local md5 = view.partial_md5_checksum
+    entry = md5 and books[md5]
+    if entry and not _isOtherBook(entry, fp, view) then return md5, entry end
+end
+
+-- Ledger key for a book not yet recorded under its path: its md5, or
+-- "<md5>#<n>" when a different book already holds that md5.
+local function _newKey(books, fp, md5, view)
+    if not (books[md5] and _isOtherBook(books[md5], fp, view)) then return md5 end
+    local n = 2
+    while books[md5 .. "#" .. n] do n = n + 1 end
+    return md5 .. "#" .. n
 end
 
 --- Sidecar fields of a document that is open in the reader. Its settings
@@ -447,23 +465,22 @@ local function _applyBook(ledger, fp, view)
     local books = ledger.books
     local entry = _finishedEntry(fp, view)
     if entry then
-        local md5 = view.partial_md5_checksum or _findByPath(books, fp)
-                    or require("util").partialMD5(fp)
-        if not md5 or _sameEntry(books[md5], entry) then return false end
-        books[md5] = entry
+        local key = _findByPath(books, fp)
+        if not key then
+            local md5 = view.partial_md5_checksum or require("util").partialMD5(fp)
+            key = md5 and _newKey(books, fp, md5, view)
+        end
+        if not key or _sameEntry(books[key], entry) then return false end
+        books[key] = entry
         return true
     end
 
     local changed = false
-    local md5 = view.partial_md5_checksum
-    if md5 and books[md5] then
-        books[md5] = nil
-        changed   = true
-    end
-    local path_md5 = _findByPath(books, fp)
-    if path_md5 then
-        books[path_md5] = nil
-        changed         = true
+    local key = _findEntry(books, fp, view)
+    while key do
+        books[key] = nil
+        changed    = true
+        key        = _findEntry(books, fp, view)
     end
     return changed
 end
@@ -639,12 +656,12 @@ end
 --- complete carries none. A complete book keeps its date; one without it gets
 --- the date the ledger recorded for it, or today when the ledger has not seen
 --- it finished. Nil when the date is unknown.
-local function _expectedFinishedDate(ledger, fp, summary, md5)
+local function _expectedFinishedDate(ledger, fp, summary, view)
     if summary.status ~= "complete" then return nil end
     if summary.date_finished then return summary.date_finished end
     if not ledger.initialised then return nil end
 
-    local _, known = _findEntry(ledger.books, fp, md5)
+    local _, known = _findEntry(ledger.books, fp, view)
     if not known then return os.date("%Y-%m-%d") end
     return _isFullDate(known.finished) and known.finished or nil
 end
@@ -657,8 +674,7 @@ local function _syncFinishedDate(ledger, fp, doc_settings)
     local summary = doc_settings:readSetting("summary")
     if type(summary) ~= "table" then return end
 
-    local date = _expectedFinishedDate(ledger, fp, summary,
-        doc_settings:readSetting("partial_md5_checksum"))
+    local date = _expectedFinishedDate(ledger, fp, summary, _liveView(fp, doc_settings))
     if date == summary.date_finished then return end
     summary.date_finished = date
     doc_settings:saveSetting("summary", summary)
@@ -753,6 +769,37 @@ function SP.markBooksGone(paths)
     SP.invalidateBooks()
     SP.invalidateStatusCounts()
     _flagScreensStale()
+end
+
+-- The ledger entry of a finished book whose file is gone, or nil. Only those
+-- entries are edited in the ledger itself: any other follows its sidecar.
+local function _goneEntry(ledger, md5)
+    local entry = ledger.books[md5]
+    return entry and entry.gone and entry or nil
+end
+
+local function _commitGone(ledger)
+    _finishedBooksStore().save(ledger)
+    SP.invalidateBooks()
+    _flagScreensStale()
+end
+
+--- Removes the entry of a finished book whose file is gone.
+function SP.removeGoneBook(md5)
+    local ledger = _loadLedger()
+    if not _goneEntry(ledger, md5) then return end
+    ledger.books[md5] = nil
+    _commitGone(ledger)
+end
+
+--- Leaves a finished book whose file is gone out of the totals and goals, or
+--- counts it again.
+function SP.setGoneBookExcluded(md5, excluded)
+    local ledger = _loadLedger()
+    local entry  = _goneEntry(ledger, md5)
+    if not entry then return end
+    entry.excluded = excluded and true or nil
+    _commitGone(ledger)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1194,6 +1241,89 @@ function SP.getYearData(db_conn)
     return _year or nil
 end
 
+-- ---------------------------------------------------------------------------
+-- Year activity — books finished and pages read per month of a year. Computed
+-- on demand, only when the Reading Insights window is open. Cached per year and
+-- per day; dropped by SP.invalidate() / SP.invalidateTimeSeries() /
+-- SP.invalidateBooks().
+-- ---------------------------------------------------------------------------
+local _activity     = {}    -- year -> the activity table, or false when the query failed
+local _activity_day = nil   -- "YYYY-MM-DD" when _activity was built
+
+-- Pages read per month of a year, with the month the next fetch queries from.
+-- The months before the current one never change, so a partial invalidation
+-- queries only the rest; SP.invalidate() drops them all.
+local _pages_cache = {}   -- year -> { pages = count[1..12], from = first month to query again (13: none) }
+
+-- Pages read per month of `year` (January first), or nil when the query failed.
+local function fetchYearPages(conn, year)
+    local kept = _pages_cache[year]
+    local from = kept and kept.from or 1
+    local pages = {}
+    for m = 1, 12 do pages[m] = kept and m < from and kept.pages[m] or 0 end
+
+    local ok, err = true, nil
+    if from <= 12 then ok, err = pcall(function()
+        -- Pages are counted as in fetchTimeSeries: distinct pages per day, summed.
+        local rw = conn:exec(string.format([[
+            WITH day_buckets AS (
+                SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime') AS d,
+                       count(DISTINCT page || '@' || id_book)                       AS pg
+                FROM page_stat_data
+                WHERE start_time >= %d AND start_time < %d AND duration > 0
+                GROUP BY d
+            )
+            SELECT substr(d, 6, 2), sum(pg) FROM day_buckets GROUP BY 1;
+        ]], os.time{ year = year, month = from, day = 1, hour = 0 }, os.time{ year = year + 1, month = 1, day = 1, hour = 0 }))
+        for i = 1, rw and rw[1] and #rw[1] or 0 do
+            local m = tonumber(rw[1][i])
+            if pages[m] then pages[m] = rownum(rw[2][i]) end
+        end
+    end) end
+    if not ok then
+        logger.warn("simpleui: stats_provider: fetchYearPages failed: " .. tostring(err))
+        return nil
+    end
+    _pages_cache[year] = { pages = pages, from = year == tonumber(os.date("%Y")) and tonumber(os.date("%m")) or 13 }
+    return pages
+end
+
+local function fetchYearActivity(conn, year)
+    local pages = fetchYearPages(conn, year)
+    if not pages then return false end
+    local books = {}
+    for m = 1, 12 do books[m] = 0 end
+
+    local total_books, total_pages = 0, 0
+    for _, book in ipairs(SP.getFinishedBooks(year)) do
+        local _, m = SP.parseStamp(book.date_finished)
+        if m and not book.exclude_from_goals then books[m] = books[m] + (book.count or 1) end
+    end
+    for m = 1, 12 do
+        total_books, total_pages = total_books + books[m], total_pages + pages[m]
+    end
+    local current = os.date("*t")
+    return { books = books, pages = pages, month = year == current.year and current.month or 12,
+             total_books = total_books, total_pages = total_pages }
+end
+
+--- Year activity of `year` (default: the current one): { books = count[1..12],
+--- pages = count[1..12] (January first), month = last month with data to draw
+--- (1-12; 12 for a past year), total_books, total_pages }. Returns nil without a
+--- DB connection or when the query failed. The same table is returned until the
+--- cache is invalidated.
+function SP.getYearActivity(db_conn, year)
+    if not db_conn then return nil end
+    local today = os.date("%Y-%m-%d")
+    if _activity_day ~= today then
+        _activity     = {}
+        _activity_day = today
+    end
+    year = year or tonumber(os.date("%Y"))
+    if _activity[year] == nil then _activity[year] = fetchYearActivity(db_conn, year) end
+    return _activity[year] or nil
+end
+
 -- Partial-invalidation flag, declared here so SP.get(), SP.invalidate() and
 -- SP.invalidateTimeSeries() all close over the same local.
 --   _streak_cache_valid: set when the streak is known-unchanged; consumed and
@@ -1240,6 +1370,8 @@ function SP.get(db_conn, year_str, needs_books)
             month_pages   = _cache.month_pages,
             year_secs     = _cache.year_secs,
             total_secs    = _cache.total_secs,
+            total_turns   = _cache.total_turns,
+            today_turns   = _cache.today_turns,
             streak        = _cache.streak,
             streak_week   = _cache.streak_week,
             longest_streak = _cache.longest_streak,
@@ -1258,10 +1390,11 @@ function SP.get(db_conn, year_str, needs_books)
     end
 
     -- Compute timestamps once, shared by all sub-queries.
-    local start_today = now - (t.hour * 3600 + t.min * 60 + t.sec)
+    -- Local midnights built from the date fields, so a DST change cannot shift them.
+    local start_today = os.time{ year = t.year, month = t.month, day = t.day, hour = 0 }
     -- t.wday: 1=Sunday, 2=Monday, ..., 7=Saturday -> days since Monday = (t.wday-2) % 7
-    local week_start     = start_today - ((t.wday - 2) % 7) * 86400
-    local rolling7_start = start_today - 6 * 86400
+    local week_start     = os.time{ year = t.year, month = t.month, day = t.day - ((t.wday - 2) % 7), hour = 0 }
+    local rolling7_start = os.time{ year = t.year, month = t.month, day = t.day - 6, hour = 0 }
     local month_start = os.time{ year = t.year, month = t.month, day = 1,
                                   hour = 0,     min  = 0,  sec = 0 }
     local year_start  = os.time{ year = t.year, month = 1, day = 1,
@@ -1298,6 +1431,8 @@ function SP.get(db_conn, year_str, needs_books)
         month_pages   = 0,
         year_secs     = 0,
         total_secs    = 0,
+        total_turns   = 0,
+        today_turns   = 0,
         streak        = 0,
         books_year    = 0,
         books_total   = 0,
@@ -1311,7 +1446,7 @@ function SP.get(db_conn, year_str, needs_books)
     local db_stamp = Config.getStatsDbStamp()
     local queries_ok = false
     if db_conn then
-        local ts, ts_err = fetchTimeSeries(db_conn, window_since, year_start,
+        local ts, ts_err = fetchTimeSeries(db_conn, window_since, year_start, start_today,
                                            today_str, week_date, month_date, rolling7_date)
         queries_ok = not ts_err
         result.today_secs  = ts.today_secs
@@ -1324,6 +1459,8 @@ function SP.get(db_conn, year_str, needs_books)
         result.month_pages = ts.month_pages
         result.year_secs   = ts.year_secs
         result.total_secs  = ts.total_secs
+        result.total_turns = ts.total_turns
+        result.today_turns = ts.today_turns
         if ts_err and Config.isFatalDbError(ts_err) then
             result.db_conn_fatal = true
         end
@@ -1347,11 +1484,10 @@ function SP.get(db_conn, year_str, needs_books)
                 result.longest_streak = _cache and _cache.longest_streak
                 _streak_cache_valid = false
             else
-                local yesterday_str = os.date("%Y-%m-%d", start_today - 86400)
-                result.streak, result.streak_week = fetchStreak(
-                    db_conn, today_str, yesterday_str, start_today, streak_week_dates)
+                local active = fetchActiveDays(db_conn)
+                result.streak, result.streak_week = fetchStreak(active, today_str, streak_week_dates)
                 Perf.mark("stats: current streak done")
-                result.longest_streak = fetchLongestStreak(db_conn)
+                result.longest_streak = fetchLongestStreak(active)
                 Perf.mark("stats: longest streak done")
 
                 -- Streak Manager freeze mechanic (day-based earning hook):
@@ -1395,13 +1531,15 @@ end
 -- Preserves _cache (SP.getStale() needs it for the stale first-paint) but
 -- clears _cache_day so the next call re-runs every DB query. Status counts are dropped too, unless the caller
 -- has already adjusted them through SP.applyStatusChange (keep_status_counts).
--- Call from: main.lua:onCloseDocument, sui_homescreen:onShow (when
--- _stats_need_refresh is set), module_reading_goals dialogs.
+-- Call from: main.lua:onCloseDocument (closed book unknown), the screen
+-- wake-up fallback in engines/sui_screen_engine.lua, infra/sui_goals.lua.
 -- ---------------------------------------------------------------------------
 function SP.invalidate(keep_status_counts)
     _cache_day          = nil
     _records_day        = nil
     _year_day           = nil
+    _activity_day       = nil
+    _pages_cache        = {}
     dropChartData()
     dropChartHistory()
     _streak_cache_valid = false
@@ -1419,8 +1557,9 @@ end
 -- day, so any later close that day is a safe no-op to skip.
 -- ---------------------------------------------------------------------------
 function SP.invalidateTimeSeries()
-    _records_day = nil
-    _year_day    = nil
+    _records_day  = nil
+    _year_day     = nil
+    _activity_day = nil
     dropChartData()
     if not _cache then return end
     _streak_cache_valid = _cache_day == os.date("%Y-%m-%d") and _cache.today_secs > 0
@@ -1458,7 +1597,8 @@ end
 -- the ledger changed or the way gone books are counted did.
 -- ---------------------------------------------------------------------------
 function SP.invalidateBooks()
-    _books_dirty = true
+    _books_dirty  = true
+    _activity_day = nil
 end
 
 -- ---------------------------------------------------------------------------

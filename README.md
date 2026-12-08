@@ -1,13 +1,13 @@
 # SimpleUI 个人版
 
-基于 Doctor Hetfield 的上游 **3.0.1**（已同步至上游 main `71ed399`，2026-10-29），个人版本 **3.0.1-personal.2**。
+基于 Doctor Hetfield 的上游 **3.1.1**（`758aedd`），个人版本 **3.1.1-personal.1**。
 [个人分支](https://github.com/dhhp2k1/simpleui.koplugin/tree/personal/pw5) ·
 [下载安装包](https://github.com/dhhp2k1/simpleui.koplugin/releases) ·
 [原版项目](https://github.com/doctorhetfield-cmd/simpleui.koplugin)
 
 保留原版界面与配置能力，未加入 AI 或资讯。目标设备为 Paperwhite 5、固件
 5.16.2.1.1；需要 KOReader 2026.03+ 和自带 CoverBrowser 插件。
-已在 PW5、固件 5.16.2.1.1、KOReader 2026.07.1 上完成开关书籍、休眠唤醒、
+此前的 3.0.1 个人版已在 PW5、固件 5.16.2.1.1、KOReader 2026.07.1 上完成开关书籍、休眠唤醒、
 隐藏恢复与批注保留，以及 LocalSend 收书后的书库分页验收。
 
 验证范围与已知限制见 [实机验证记录](docs/DEVICE_VALIDATION.md)。

@@ -27,6 +27,7 @@ local N_ = require("infra/sui_i18n").ngettext
 local T  = require("ffi/util").template
 local Arrange         = require("features/sui_arrange")
 local Config          = require("infra/sui_config")
+local Text            = require("infra/sui_text")
 local GridRenderer    = require("engines/sui_book_grid")
 local PageNav         = require("engines/sui_page_nav")
 local PageState       = require("engines/sui_section_label").PageState
@@ -404,15 +405,6 @@ end
 -- ---------------------------------------------------------------------------
 -- Stat map
 -- ---------------------------------------------------------------------------
-local function fmtTime(secs)
-    secs = math.floor(secs or 0)
-    if secs <= 0 then return string.format(_("%dm"), 0) end
-    local h = math.floor(secs / 3600); local m = math.floor((secs % 3600) / 60)
-    if h > 0 and m > 0 then return string.format(_("%dh %dm"), h, m)
-    elseif h > 0        then return string.format(_("%dh"), h)
-    else                     return string.format(_("%dm"), m) end
-end
-
 -- Hour of the day (0-23) as the clock range it covers, following the device's
 -- 12/24 h setting.
 local function fmtHourRange(hour)
@@ -435,21 +427,24 @@ local HEAT_DAYS = 12 * 7
 -- Per stat: `display_label` names it in menus; `value` and `label` (or
 -- `label_fn`) are the number and its description. Detailed cards also use
 -- `title` (card heading), `icon` (a SUIStyle.ICON name) and the optional
--- `unit_fn`, a unit drawn small beside the value, and `value_pct`, the size of
+-- `unit_fn`, a unit drawn small beside the value, `detail_value`, a value that
+-- replaces `value` on detailed cards, and `value_pct`, the size of
 -- the value relative to the regular one (for text wider than a number). `detail_title` and
 -- `detail_label` override `title` and `label` on detailed cards, where the
 -- heading already carries part of the description.
 local STAT_MAP = {
-    today_time  = { title = _("Today"), icon = "clock", display_label = _("Reading time today"),      value = function(s) return fmtTime(s.today_secs) end,   label = _("of reading today"), detail_label = _("of reading") },
+    today_time  = { title = _("Today"), icon = "clock", display_label = _("Reading time today"),      value = function(s) return Text.formatDuration(s.today_secs) end,   label = _("of reading today"), detail_label = _("of reading") },
     today_pages = { title = _("Today"), icon = "page", display_label = _("Pages read today"),     value = function(s) return tostring(s.today_pages) end, label = _("pages read today"), detail_label = _("pages read") },
-    week_time   = { title = _("This week"), icon = "clock", display_label = _("Reading time this week"),  value = function(s) return fmtTime(s.week_secs) end,    label = _("of reading this week"), detail_label = _("of reading") },
+    week_time   = { title = _("This week"), icon = "clock", display_label = _("Reading time this week"),  value = function(s) return Text.formatDuration(s.week_secs) end,    label = _("of reading this week"), detail_label = _("of reading") },
     week_pages  = { title = _("This week"), icon = "page", display_label = _("Pages read this week"), value = function(s) return tostring(s.week_pages) end,  label = _("pages read this week"), detail_label = _("pages read") },
-    year_time   = { title = _("This year"), icon = "clock", display_label = _("Reading time this year"), value = function(s) return fmtTime(s.year_secs) end,   label = _("of reading this year"), detail_label = _("of reading") },
-    avg_time    = { title = _("Daily average"), icon = "clock", display_label = _("Daily average, last 7 days"),  value = function(s) return fmtTime(s.avg_secs) end,     label = _("daily avg (7 days)"), detail_label = _("last 7 days") },
+    year_time   = { title = _("This year"), icon = "clock", display_label = _("Reading time this year"), value = function(s) return Text.formatDuration(s.year_secs) end,   label = _("of reading this year"), detail_label = _("of reading") },
+    avg_time    = { title = _("Daily average"), icon = "clock", display_label = _("Daily average, last 7 days"),  value = function(s) return Text.formatDuration(s.avg_secs) end,     label = _("daily avg (7 days)"), detail_label = _("last 7 days") },
     avg_pages   = { title = _("Daily average"), icon = "page", display_label = _("Pages per day, last 7 days"), value = function(s) return tostring(s.avg_pages) end,   label = _("pages/day (7 days)"), detail_title = _("Pages per day"), detail_label = _("last 7 days") },
-    month_time  = { title = _("This month"), icon = "clock", display_label = _("Reading time this month"), value = function(s) return fmtTime(s.month_secs) end,   label = _("of reading this month"), detail_label = _("of reading") },
+    month_time  = { title = _("This month"), icon = "clock", display_label = _("Reading time this month"), value = function(s) return Text.formatDuration(s.month_secs) end,   label = _("of reading this month"), detail_label = _("of reading") },
     month_pages = { title = _("This month"), icon = "page", display_label = _("Pages read this month"),value = function(s) return tostring(s.month_pages) end, label = _("pages read this month"), detail_label = _("pages read") },
-    total_time  = { title = _("All time"), icon = "clock", display_label = _("Total reading time"),   value = function(s) return fmtTime(s.total_secs) end,   label = _("of reading, all time"), detail_label = _("of reading") },
+    pages_total = { title = _("Pages turned"), icon = "page", display_label = _("Total pages turned"), value = function(s) return tostring(s.total_turns) end, label = _("total pages turned"),
+                    detail_value = function(s) return "+" .. s.today_turns end, unit_fn = function() return _("today") end },
+    total_time  = { title = _("All time"), icon = "clock", display_label = _("Total reading time"),   value = function(s) return Text.formatDuration(s.total_secs) end,   label = _("of reading, all time"), detail_label = _("of reading") },
     total_books = { title = _("All time"), icon = "book", display_label = _("Books finished"),  value = function(s) return tostring(s.total_books) end, label = _("books finished") },
     streak      = { title = _("Streak"), icon = "streak", display_label = _("Reading streak"),            value = function(s) return s.streak > 0 and tostring(s.streak) or "—" end,
                     label_fn = function(s)
@@ -459,10 +454,10 @@ local STAT_MAP = {
                     unit_fn = function(s) return s.streak > 0 and N_("day", "days", s.streak) or nil end },
     session_longest = { title = _("Records"), icon = "clock", display_label = _("Longest session, 90 days"), label = _("longest session (90 days)"),
                         detail_title = _("Longest session"), detail_label = _("last 90 days"),
-                        value = function(s) return s.rec_sessions > 0 and fmtTime(s.rec_longest_secs) or "—" end },
+                        value = function(s) return s.rec_sessions > 0 and Text.formatDuration(s.rec_longest_secs) or "—" end },
     session_avg     = { title = _("Records"), icon = "clock", display_label = _("Average session, 90 days"), label = _("average session (90 days)"),
                         detail_title = _("Average session"), detail_label = _("last 90 days"),
-                        value = function(s) return s.rec_sessions > 0 and fmtTime(s.rec_avg_secs) or "—" end },
+                        value = function(s) return s.rec_sessions > 0 and Text.formatDuration(s.rec_avg_secs) or "—" end },
     pages_per_hour  = { title = _("Records"), icon = "page", display_label = _("Reading speed, 90 days"),      label = _("pages/hour (90 days)"),
                         detail_title = _("Pages per hour"), detail_label = _("last 90 days"),
                         value = function(s)
@@ -626,6 +621,7 @@ local STAT_CHANGED_CAT = {
     month_time  = "timeseries",
     month_pages = "timeseries",
     total_time  = "timeseries",
+    pages_total = "timeseries",
     year_time   = "timeseries",
     streak      = "streak",
     status_unread    = "status",
@@ -722,6 +718,8 @@ local function _collectStats(ctx)
         month_secs  = sp.month_secs  or 0,
         month_pages = sp.month_pages or 0,
         total_secs  = sp.total_secs  or 0,
+        total_turns = sp.total_turns or 0,
+        today_turns = sp.today_turns or 0,
         year_secs   = sp.year_secs   or 0,
         total_books = sp.books_total or 0,
         streak      = sp.streak      or 0,
@@ -894,9 +892,22 @@ local function _buildDayParts(stats, d, max_w, free_h, clr_blk, clr_sub)
     }
 end
 
+-- Drums showing the page turns of all time (at least six digits), the last one
+-- turning when pages were turned today. The drums take `clr_fill`, the digits the
+-- colour that reads on it.
+local function _buildOdometer(stats, d, max_w, free_h, clr_fill, on_accent)
+    local COLOR = SUIStyle.COLOR
+    local digit_color = on_accent and SUIStyle.accentFg()
+        or (SUIStyle.isSurface(clr_fill) and COLOR.text_primary or COLOR.surface)
+    return Charts.odometer{
+        digits = string.format("%06d", stats.total_turns), rolling = stats.today_turns > 0,
+        w = max_w, avail_h = free_h, max_w = d.bar_max, color = clr_fill, digit_color = digit_color,
+    }
+end
+
 -- Chart drawn under the value of a detailed card (the stat's `chart` kind), or
 -- nil when the stat has none or it does not fit in `free_h` x `max_w`.
-local function _buildCardExtra(stat_id, stats, d, max_w, free_h, clr_blk, clr_sub)
+local function _buildCardExtra(stat_id, stats, d, max_w, free_h, clr_blk, clr_sub, on_accent)
     local kind = STAT_MAP[stat_id].chart
     if kind == "month" then
         return _buildMonthBars(stats, d, max_w, free_h, clr_blk)
@@ -906,6 +917,8 @@ local function _buildCardExtra(stat_id, stats, d, max_w, free_h, clr_blk, clr_su
         return _buildWeekCompare(stats, d, max_w, free_h, clr_blk)
     elseif kind == "dayparts" then
         return _buildDayParts(stats, d, max_w, free_h, clr_blk, clr_sub)
+    elseif kind == "odometer" then
+        return _buildOdometer(stats, d, max_w, free_h, clr_blk, on_accent)
     elseif kind == "streak_dots" then
         return _buildStreakDots(stats.streak_week, d, max_w, free_h, clr_blk)
     elseif kind == "week" then
@@ -988,7 +1001,7 @@ local function _buildDetailedInner(stat_id, stats, d, clr_blk, clr_sub, card_w, 
     local unit_w = unit and UI.makeColoredText{
         text = unit, face = d.face_lbl, bold = d.bold_lbl, fgcolor = clr_sub,
     }
-    local val_w = _makeValueWidget(stat_id, entry.value(stats), stats, d, clr_blk, clr_icon,
+    local val_w = _makeValueWidget(stat_id, (entry.detail_value or entry.value)(stats), stats, d, clr_blk, clr_icon,
         math.max(1, inner_w - (unit_w and unit_w:getSize().w + d.dots_gap or 0)))
     -- The unit shares the value's baseline: its box is raised by the difference
     -- between the descents of the two sizes.
@@ -1007,7 +1020,7 @@ local function _buildDetailedInner(stat_id, stats, d, clr_blk, clr_sub, card_w, 
     -- height: the chart sits at the bottom, the description right under the value.
     local body_h = math.max(0, card_h - 2 * d.pad - header:getSize().h - value_row:getSize().h
         - d.dots_gap - d.body_gap)
-    local body_content = _buildCardExtra(stat_id, stats, d, inner_w, body_h, clr_head, clr_sub)
+    local body_content = _buildCardExtra(stat_id, stats, d, inner_w, body_h, clr_head, clr_sub, clr_accent and true or false)
         or UI.makeColoredText{
             text = entry.detail_label or (entry.label_fn and entry.label_fn(stats) or entry.label),
             face = d.face_lbl, bold = d.bold_lbl, fgcolor = clr_sub,
@@ -1171,41 +1184,14 @@ local function openEditSheet(id, pfx, stat_id, on_changed)
     }
 end
 
--- Sheet of a tapped card: the window the card opens, and its edit sheet.
-local function showCardSheet(id, stat_id, ctx)
-    local ActionSheet = require("engines/sui_action_sheet")
-    local entry = STAT_MAP[stat_id]
-    local open_text, open_icon = _("Reading Insights"), "chart"
-    if stat_id == "total_books" then
-        open_text, open_icon = _("Finished Books"), "book"
-    elseif stat_id == "streak" then
-        open_text, open_icon = _("Streak"), "streak"
-    end
-    local items = {
-        {
-            text     = open_text,
-            sui_icon = open_icon,
-            callback = function()
-                if not _openStatDetail(stat_id) then openReadingInsights() end
-            end,
-        },
-    }
-    if entry then
-        items[#items + 1] = {
-            text     = _("Edit card"),
-            sui_icon = "edit",
-            callback = function() openEditSheet(id, ctx.pfx, stat_id, ctx.refresh_fn) end,
-        }
-    end
-    ActionSheet.show{
-        name       = "sui_win_stat_card",
-        title      = entry and entry.display_label,
-        icon       = entry and entry.icon,
-        auto_close = true,
-        fit_width  = true,
-        sections   = { ActionSheet.list(items) },
-    }
+-- Opens the window of a tapped card: its detail window, else Reading Insights.
+local function openCard(stat_id)
+    if not _openStatDetail(stat_id) then openReadingInsights() end
 end
+
+-- Card under the last long-press of each instance, keyed by pfx .. id. Taken
+-- by the screen engine when the long-press opens the module settings.
+local _held_cards = {}
 
 -- Wraps a card in a D-pad focus stop whose Press runs `on_select`. The focus
 -- frame follows the wrapper's painted box, so no rebuild is needed to move it.
@@ -1402,7 +1388,7 @@ local function build(id, w, ctx)
     local function addFocusStop(cell, r, card)
         if not ctx.kbStops then return card end
         local stop = _makeFocusStop(card, cardWidth(cell.span), row_h[r], function()
-            showCardSheet(id, cell.id, ctx)
+            openCard(cell.id)
         end)
         local stops = row_stops[r]
         stops[#stops + 1] = { id = cell.id, widget = stop }
@@ -1488,18 +1474,25 @@ local function build(id, w, ctx)
         },
     }
     tappable.ges_events = {
-        TapStatCard = { GestureRange:new{ ges = "tap", range = function() return tappable.dimen end } },
+        TapStatCard  = { GestureRange:new{ ges = "tap",  range = function() return tappable.dimen end } },
+        HoldStatCard = { GestureRange:new{ ges = "hold", range = function() return tappable.dimen end } },
     }
+    -- Id of the card under gesture `ges`, if any.
+    local function cardAtGesture(ges)
+        if not (ges and ges.pos and tappable.dimen) then return nil end
+        local dx = ges.pos.x - tappable.dimen.x - offset_x
+        -- The rows of cards are drawn mirrored in an RTL layout.
+        if BD.mirroredUILayout() then dx = row_w - dx end
+        return cardAt(dx, ges.pos.y - tappable.dimen.y)
+    end
     function tappable:onTapStatCard(_, ges)
-        local sid
-        if ges and ges.pos and self.dimen then
-            local dx = ges.pos.x - self.dimen.x - offset_x
-            -- The rows of cards are drawn mirrored in an RTL layout.
-            if BD.mirroredUILayout() then dx = row_w - dx end
-            sid = cardAt(dx, ges.pos.y - self.dimen.y)
-        end
-        showCardSheet(id, sid, ctx)
+        openCard(cardAtGesture(ges))
         return true
+    end
+    -- Records the held card and lets the hold through to the module wrapper,
+    -- which opens the module settings.
+    function tappable:onHoldStatCard(_, ges)
+        _held_cards[ctx.pfx .. id] = cardAtGesture(ges)
     end
 
     local result = tappable
@@ -1766,6 +1759,14 @@ local function getMenuItems(id, ctx_menu)
     }, ctx_menu)
 end
 
+-- True when the stat `stat_id` is on the grid of instance `id`.
+local function isShown(id, pfx, stat_id)
+    for _i, sid in ipairs(_getItems(id, pfx)) do
+        if sid == stat_id then return true end
+    end
+    return false
+end
+
 -- ---------------------------------------------------------------------------
 -- Instances
 -- ---------------------------------------------------------------------------
@@ -1791,6 +1792,22 @@ local function makeInstance(inst_id)
     function S.build(w, ctx) return build(inst_id, w, ctx) end
     function S.getHeight(ctx) return getHeight(inst_id, ctx) end
     function S.getMenuItems(ctx_menu) return getMenuItems(inst_id, ctx_menu) end
+    -- A long-press on a card adds a button opening that card's edit sheet.
+    function S.takeHoldAction(pfx)
+        local key = pfx .. inst_id
+        local stat_id = _held_cards[key]
+        _held_cards[key] = nil
+        if not (stat_id and STAT_MAP[stat_id]) then return nil end
+        return {
+            icon   = "edit",
+            label  = _("Edit Card"),
+            on_tap = function(on_changed)
+                if isShown(inst_id, pfx, stat_id) then
+                    openEditSheet(inst_id, pfx, stat_id, on_changed)
+                end
+            end,
+        }
+    end
     return S
 end
 

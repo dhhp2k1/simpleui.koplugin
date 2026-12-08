@@ -296,6 +296,11 @@ end
 ---                    mirror of the bottom-right one. `glyph` comes from
 ---                    SUIStyle.icon(). `label`, read on every repaint, turns
 ---                    the square into a pill with the text beside the glyph.
+---   left_aux_btn   { glyph = string, label = string | nil,
+---                    on_tap = function(ctx) } | nil
+---                  — button right of left_btn (or in its place without
+---                    one), drawn on the root screen only; `label` turns it
+---                    into a pill like left_btn's
 ---   nav_path       { {id, params}, ... } | nil — screens pushed on top of the
 ---                                  root before the first paint
 ---   width          number | nil  — px (default: 5/6 of screen)
@@ -336,6 +341,23 @@ end
 ---                                  the navbar region).
 ---
 --- @return SUIWindow
+
+-- Widths of a window `width` portrait pixels wide (nil: the default width) in
+-- the current orientation: base (portrait), frame, side padding and content.
+local function _frameWidths(width)
+    local landscape_factor = UI.getLandscapeFactor()
+    local base_w  = width or math.floor(UI.getPortraitDims() * 5 / 6)
+    local modal_w = math.floor(base_w * landscape_factor)
+    local pad_h   = math.floor(Screen:scaleBySize(20) * landscape_factor)
+    return base_w, modal_w, pad_h, modal_w - 2 * pad_h
+end
+
+--- Content width (ctx.inner_w) of a window `width` portrait pixels wide (nil:
+--- the default width), for sizing content before the window is built.
+function SUIWindow.innerWidth(width)
+    return (select(4, _frameWidths(width)))
+end
+
 -- Height of a window that passes no `height`: 23/30 of the portrait height, before
 -- the landscape factor. Callers that size content to the window use it too.
 function SUIWindow.defaultHeight()
@@ -362,17 +384,13 @@ function SUIWindow:new(opts)
     -- shrink on top of an already-swapped axis, squashing height instead of
     -- scaling both axes down uniformly. opts.width/opts.height, when passed
     -- explicitly by callers, are likewise expected to be portrait-based.
-    local portrait_w = UI.getPortraitDims()
     local landscape_factor = UI.getLandscapeFactor()
     o._scale         = landscape_factor
-    o._base_w        = opts.width or math.floor(portrait_w * 5 / 6)
-    o._modal_w       = math.floor(o._base_w * landscape_factor)
+    o._base_w, o._modal_w, o._pad_h, o._inner_w = _frameWidths(opts.width)
     o._modal_h       = math.floor((opts.height or SUIWindow.defaultHeight()) * landscape_factor)
     o._screen_w      = sw
     o._screen_h      = sh
     o._pad_v         = math.floor(Size.padding.large   * landscape_factor)
-    o._pad_h         = math.floor(Screen:scaleBySize(20) * landscape_factor)
-    o._inner_w       = o._modal_w - 2 * o._pad_h
     o._navpager_mode = opts.navpager_mode == true
     o._bottom_inset  = opts.bottom_inset or 0
     -- When true, the window shrinks to fit page 1's content instead of
@@ -406,6 +424,7 @@ function SUIWindow:new(opts)
     o._icon          = opts.icon or (o._has_settings_btn and "settings" or nil)
     o._action_btn    = opts.action_btn
     o._left_btn      = opts.left_btn
+    o._left_aux_btn  = opts.left_aux_btn
     o._corner_btn_rects = nil
     o._name          = opts.name or "sui_win_unnamed"
     -- When true, _buildTitleBar/_rebuildFrame skip the TitleBar entirely (no
@@ -1238,7 +1257,7 @@ function SUIWindow:_rebuildFrame(ctx, items)
         end
     end
 
-    local corner_btn, left_btn
+    local corner_btn, left_btn, aux_btn
     if self._has_settings_btn then
         corner_btn = {
             glyph  = SUIStyle.icon("settings"),
@@ -1262,15 +1281,29 @@ function SUIWindow:_rebuildFrame(ctx, items)
             on_tap = function() left.on_tap(ctx) end,
         }
     end
+    if self:_hasLeftAuxBtn() then
+        local aux = self._left_aux_btn
+        aux_btn = {
+            glyph  = aux.glyph,
+            label  = aux.label,
+            on_tap = function() aux.on_tap(ctx) end,
+        }
+    end
     self._corner_btn_rects = {}
-    if corner_btn or left_btn then
+    if corner_btn or left_btn or aux_btn then
         final_widget = OverlapGroup:new{
             dimen = Geom:new{ w = self._inner_w, h = inner_h },
             final_widget,
         }
         -- Left first, so the focus ring follows the visual order.
+        local left_x = 0
         if left_btn then
-            final_widget[#final_widget + 1] = self:_buildCornerButton(left_btn, inner_h, dot_h, "left")
+            local btn = self:_buildCornerButton(left_btn, inner_h, dot_h, "left")
+            final_widget[#final_widget + 1] = btn
+            left_x = btn.dimen.w + SZ(Screen:scaleBySize(8))
+        end
+        if aux_btn then
+            final_widget[#final_widget + 1] = self:_buildCornerButton(aux_btn, inner_h, dot_h, "left", left_x)
         end
         if corner_btn then
             final_widget[#final_widget + 1] = self:_buildCornerButton(corner_btn, inner_h, dot_h, "right")
@@ -1710,9 +1743,14 @@ function SUIWindow:_hasLeftBtn()
     return self._left_btn ~= nil and #self._nav_stack == 1
 end
 
+-- True when the button right of the bottom-left one is shown (root screen only).
+function SUIWindow:_hasLeftAuxBtn()
+    return self._left_aux_btn ~= nil and #self._nav_stack == 1
+end
+
 -- True when a corner button occupies the page-dot row on the current screen.
 function SUIWindow:_hasCornerBtn()
-    return self._has_settings_btn or self:_hasActionBtn() or self:_hasLeftBtn()
+    return self._has_settings_btn or self:_hasActionBtn() or self:_hasLeftBtn() or self:_hasLeftAuxBtn()
 end
 
 -- Corner controls and toolbar buttons share one size and corner radius.
@@ -1791,12 +1829,13 @@ end
 
 -- Anchors a square button to the bottom-right ("right") or bottom-left
 -- ("left") corner of the inner area, vertically centred in the page-dot row.
--- `spec` is a SquareButton spec. The button's horizontal span is recorded so
--- the dot bar lets taps on it through.
-function SUIWindow:_buildCornerButton(spec, inner_h, dot_h, side)
+-- `spec` is a SquareButton spec; `left_x` shifts a left button right of the
+-- corner. The button's horizontal span is recorded so the dot bar lets taps on
+-- it through.
+function SUIWindow:_buildCornerButton(spec, inner_h, dot_h, side, left_x)
     local btn      = SUIWindow.SquareButton(spec)
     local btn_w    = btn.dimen.w
-    local offset_x = (side == "left") and 0 or (self._inner_w - btn_w)
+    local offset_x = (side == "left") and (left_x or 0) or (self._inner_w - btn_w)
     local offset_y = inner_h - dot_h + math.floor((dot_h - btn.dimen.h) / 2)
     btn.overlap_offset = { offset_x, offset_y }
     local rects = self._corner_btn_rects
@@ -2380,14 +2419,22 @@ function SUIWindow.ListRow(opts)
         end
 
         if opts.checked ~= nil then
-            -- Both states take the accent colour.
+            -- Both states take the accent colour, or the inactive grey on a
+            -- disabled row.
+            local mark = {
+                text      = SUIStyle.selectionIcon(opts.radio == true, opts.checked),
+                face      = _faceIcon(),
+                alignment = "right",
+            }
+            if is_disabled then
+                mark.fgcolor = _clrInactive()
+                mark = UI.makeColoredText(mark)
+            else
+                mark = UI.makeAccentText(mark, _clrPrimary())
+            end
             table.insert(right_hg, RightContainer:new{
                 dimen = Geom:new{ w = _CHEVRON_W(), h = left_h },
-                UI.makeAccentText({
-                    text      = SUIStyle.selectionIcon(opts.radio == true, opts.checked),
-                    face      = _faceIcon(),
-                    alignment = "right",
-                }, _clrPrimary()),
+                mark,
             })
         elseif opts.right_icon and opts.right_icon ~= "" then
             table.insert(right_hg, RightContainer:new{
@@ -3044,7 +3091,10 @@ function SUIWindow.MonthDropdown(opts)
     return SUIWindow.PeriodDropdown{
         inner_w = opts.inner_w,
         compact = opts.compact,
-        label   = DateNames.monthFull()[selected.month] .. " " .. selected.year,
+        label   = (_("{month} {year}"):gsub("{([%w_]+)}", {
+            month = DateNames.monthFull()[selected.month],
+            year  = tostring(selected.year),
+        })),
         on_open = function(anchor)
             SUIWindow.MonthPicker{
                 anchor    = anchor,
@@ -4449,13 +4499,23 @@ end
 --- ctx.push("arrange", ...) plus
 ---   title     string          window title
 ---   on_close  function|nil    runs when the window closes
+---   footer    table|nil       footer button { text, on_tap(ctx) }
 --- @return SUIWindow
 function SUIWindow.showArrange(opts)
+    local footer = opts.footer
     local win = SUIWindow:new{
         name     = "sui_win_arrange",
         icon     = "arrange",
         title    = opts.title,
         on_close = opts.on_close,
+        screen_footers = footer and {
+            __root__ = function(ctx)
+                return SUIWindow.CenteredButtonFooter(ctx, {
+                    text   = footer.text,
+                    on_tap = function() footer.on_tap(ctx) end,
+                })
+            end,
+        } or nil,
         screens  = {
             __root__ = function(ctx) return buildArrangeScreen(ctx, opts) end,
         },
